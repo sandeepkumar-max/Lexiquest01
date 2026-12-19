@@ -1,6 +1,7 @@
 {
   "project_info": {
     "project_number": "78991956591",
+    "firebase_url": "https://gen-lang-client-0898565902-default-rtdb.asia-southeast1.firebasedatabase.app",
     "project_id": "gen-lang-client-0898565902",
     "storage_bucket": "gen-lang-client-0898565902.firebasestorage.app"
   },
@@ -13,6 +14,22 @@
         }
       },
       "oauth_client": [
+        {
+          "client_id": "78991956591-0c9jvulr4er3v8fei51oo23ga59d020u.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.lexiquest.app",
+            "certificate_hash": "eb5b4be12a46a1b836cb46623cf505809fb46e67"
+          }
+        },
+        {
+          "client_id": "78991956591-9fgprjqeeb9spplmjcq5t7jsquc0jftv.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.lexiquest.app",
+            "certificate_hash": "49d8295ad9aede360b79fd0c4ba3693054b696f5"
+          }
+        },
         {
           "client_id": "78991956591-deiljjk611nkkaa1l6781oj338nbd4v0.apps.googleusercontent.com",
           "client_type": 1,

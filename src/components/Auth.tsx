@@ -70,6 +70,46 @@ const Auth: React.FC<AuthProps> = ({ onSuccess }) => {
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    setError('');
+    setSuccess('');
+    setLoading(true);
+
+    try {
+      let result;
+      try {
+        // Use Android Credential Manager first (handles modern Play Services & shows all device accounts).
+        result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: true });
+      } catch (credErr: any) {
+        const credMsg = String(credErr?.message || '');
+        if (/cancel|dismiss|abort/i.test(credMsg)) {
+          throw credErr;
+        }
+        // Fallback to legacy GoogleSignInClient only if Credential Manager has no available credentials.
+        if (/no credential|no matching credential|NoCredential/i.test(credMsg)) {
+          result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: false });
+        } else {
+          throw credErr;
+        }
+      }
+
+      if (!result.user) {
+        throw new Error('Google sign-in was cancelled. Please choose an account to continue.');
+      }
+      onSuccess(result.user);
+    } catch (err: any) {
+      console.error('Google sign-in error:', err);
+      const message = String(err?.message || '');
+      setError(
+        /cancel|dismiss|abort/i.test(message)
+          ? 'Google sign-in was cancelled.'
+          : message || 'Could not sign in with Google. Please try again.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col items-center justify-center p-6 font-sans pt-safe pb-safe">
       <motion.div
@@ -146,6 +186,31 @@ const Auth: React.FC<AuthProps> = ({ onSuccess }) => {
                   {loading ? <Loader2 className="w-5 h-5 animate-spin mx-auto" /> : isLogin ? 'Sign In' : 'Create Account'}
                 </button>
               </form>
+
+              <div className="flex items-center gap-3 my-5" aria-hidden="true">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">or</span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={loading}
+                className="w-full py-4 bg-white text-slate-700 border border-slate-200 rounded-2xl font-black text-sm hover:bg-slate-50 hover:border-slate-300 transition-all active:scale-95 disabled:bg-slate-100 disabled:text-slate-400 flex items-center justify-center gap-3 shadow-sm"
+              >
+                {loading ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <svg className="w-5 h-5" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="#4285F4" d="M21.35 12.23c0-.71-.06-1.4-.18-2.05H12v3.88h5.24a4.48 4.48 0 0 1-1.94 2.94v2.52h3.14c1.84-1.69 2.91-4.18 2.91-7.29Z" />
+                    <path fill="#34A853" d="M12 21.75c2.63 0 4.84-.87 6.45-2.36l-3.14-2.43c-.87.58-1.98.92-3.31.92-2.54 0-4.7-1.72-5.47-4.03H3.29v2.6A9.75 9.75 0 0 0 12 21.75Z" />
+                    <path fill="#FBBC05" d="M6.53 13.85A5.87 5.87 0 0 1 6.22 12c0-.64.11-1.26.31-1.85v-2.6H3.29A9.75 9.75 0 0 0 2.25 12c0 1.57.38 3.06 1.04 4.45l3.24-2.6Z" />
+                    <path fill="#EA4335" d="M12 6.13c1.43 0 2.72.49 3.73 1.45l2.8-2.8C16.84 3.2 14.63 2.25 12 2.25a9.75 9.75 0 0 0-8.71 5.3l3.24 2.6C7.3 7.85 9.46 6.13 12 6.13Z" />
+                  </svg>
+                )}
+                Continue with Google
+              </button>
 
               {/* Status Messages */}
               <AnimatePresence>

@@ -15,7 +15,7 @@ import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { AdMob, BannerAdPosition } from '@capacitor-community/admob';
 import { App as CapApp } from '@capacitor/app';
 import { Dialog } from '@capacitor/dialog';
-import { Book, BookOpen, Search, Settings, Plus, Trash2, CheckCircle, AlertCircle, FileText, GraduationCap, PenTool, Pencil, Lock, Unlock, Volume2, X, Sliders, Bell, Flame, Save, Download, Upload, Share2, Clock, ChevronLeft, Star, LogIn, UserPlus, Target, Sparkles, Send, Bot, MessageSquare, RefreshCw, Info, Languages, Mic, Moon, Sun, BarChart3, Trophy, Phone, Bookmark, PhoneOff, User, Sword, Zap } from 'lucide-react';
+import { Book, BookOpen, Search, Settings, Plus, Trash2, CheckCircle, AlertCircle, FileText, GraduationCap, PenTool, Pencil, Lock, Unlock, Volume2, X, Sliders, Bell, Flame, Save, Download, Upload, Share2, Clock, ChevronLeft, Star, LogIn, UserPlus, Target, Sparkles, Send, Bot, MessageSquare, RefreshCw, Info, Languages, Mic, Moon, Sun, BarChart3, Trophy, Phone, Bookmark, PhoneOff, User, Sword, Zap, Instagram, Play, Pause, RotateCcw } from 'lucide-react';
 import { COMMON_WORDS } from './lib/dictionary';
 import { LEARN_WORDS } from './lib/learnWords';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
@@ -27,6 +27,7 @@ import { SpeechRecognition } from '@capacitor-community/speech-recognition';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { Network } from '@capacitor/network';
 import { GRAMMAR_RULES } from './lib/grammarRules';
+import { getServerUsage, requestLexiApi, type ServerUsage } from './lib/serverApi';
 
 type Tab = 'learn' | 'test' | 'grammar' | 'dictionary' | 'ai-coach' | 'profile';
 
@@ -34,27 +35,17 @@ interface DictPhonetic { text?: string; audio?: string; }
 interface DictDefinition { definition: string; example?: string; synonyms: string[]; antonyms: string[]; }
 interface DictMeaning { partOfSpeech: string; definitions: DictDefinition[]; synonyms: string[]; antonyms: string[]; }
 interface DictEntry { word: string; phonetic?: string; phonetics: DictPhonetic[]; meanings: DictMeaning[]; }
+type RankedUser = { uid?: string; name: string; xp: number; level: number; photoURL?: string; streakDays?: number; leagueTier?: number; leaguePoints?: number };
+type PublicProfile = Omit<RankedUser, 'uid'> & { uid: string };
 
 
 
 const MASTER_ADMIN_EMAIL = 'sandeepkumarspj290@gmail.com';
+const FREE_DAILY_AI_MESSAGE_LIMIT = 10;
 
 // Deterministic 1-to-1 chat document id so both users land on the same thread
 const chatIdFor = (uidA: string, uidB: string) => [uidA, uidB].sort().join('_');
 const CHAT_MAX_LENGTH = 500;
-
-// --- AI PROVIDER (Gemini via OpenAI-compatible API, Groq as fallback) ---
-const GEMINI_API_KEY = import.meta.env.VITE_GEMINI_API_KEY as string | undefined;
-const GROQ_API_KEY = import.meta.env.VITE_GROQ_API_KEY as string | undefined;
-const AI_ENDPOINT = GEMINI_API_KEY
-  ? 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-  : 'https://api.groq.com/openai/v1/chat/completions';
-const AI_SMART_MODELS = GEMINI_API_KEY
-  ? ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']
-  : ['llama-3.3-70b-versatile'];
-const AI_FAST_MODELS = GEMINI_API_KEY
-  ? ['gemini-3.1-flash-lite', 'gemini-3.6-flash']
-  : ['llama-3.1-8b-instant'];
 
 interface AiMessage { role: 'system' | 'user' | 'assistant' | 'model'; content: string; }
 
@@ -64,111 +55,19 @@ async function aiComplete(options: {
   json?: boolean;
   tier?: 'fast' | 'smart';
 }): Promise<string> {
-  const apiKey = GEMINI_API_KEY || GROQ_API_KEY;
-  if (!apiKey) throw new Error('API Key missing');
-
-  const models = options.tier === 'smart' ? AI_SMART_MODELS : AI_FAST_MODELS;
-  let lastError: unknown = null;
-
-  for (const model of models) {
-    try {
-      const response = await fetch(AI_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model,
-          messages: options.messages.map(m => ({
-            role: m.role === 'model' ? 'assistant' : m.role,
-            content: m.content
-          })),
-          ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-          ...(options.json ? { response_format: { type: 'json_object' } } : {})
-        })
-      });
-      if (!response.ok) {
-        lastError = new Error(`AI request failed (${response.status})`);
-        continue;
-      }
-      const data = await response.json();
-      const content = data.choices?.[0]?.message?.content;
-      if (typeof content === 'string' && content.trim()) return content;
-      lastError = new Error('Empty AI response');
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error('AI unavailable');
-}
-
-// Streaming variant — words dikhte hain jaise jaise AI likhta hai (perceived speed 3-5x)
-async function aiCompleteStream(options: {
-  messages: AiMessage[];
-  maxTokens?: number;
-  json?: boolean;
-  tier?: 'fast' | 'smart';
-  onDelta: (text: string) => void;
-}): Promise<string> {
-  const apiKey = GEMINI_API_KEY || GROQ_API_KEY;
-  if (!apiKey) throw new Error('API Key missing');
-
-  const models = options.tier === 'smart' ? AI_SMART_MODELS : AI_FAST_MODELS;
-  let lastError: unknown = null;
-
-  for (const model of models) {
-    try {
-      const response = await fetch(AI_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model,
-          messages: options.messages.map(m => ({
-            role: m.role === 'model' ? 'assistant' : m.role,
-            content: m.content
-          })),
-          stream: true,
-          ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-          ...(options.json ? { response_format: { type: 'json_object' } } : {})
-        })
-      });
-      if (!response.ok || !response.body) {
-        lastError = new Error(`AI request failed (${response.status})`);
-        continue;
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let full = '';
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') {
-            if (full.trim()) return full;
-            lastError = new Error('Empty AI response');
-            break;
-          }
-          try {
-            const json = JSON.parse(payload);
-            const delta = json.choices?.[0]?.delta?.content || '';
-            if (delta) { full += delta; options.onDelta(delta); }
-          } catch { /* partial JSON line — ignore */ }
-        }
-      }
-      if (full.trim()) return full;
-      lastError = new Error('Empty AI response');
-    } catch (err) {
-      lastError = err;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error('AI unavailable');
+  const system = options.messages.find(message => message.role === 'system')?.content;
+  const conversation = options.messages
+    .filter(message => message.role !== 'system')
+    .map(message => ({ role: message.role === 'model' ? 'assistant' : message.role, content: message.content }));
+  const latest = [...conversation].reverse().find(message => message.role === 'user')?.content;
+  if (!latest) throw new Error('AI prompt is empty');
+  const result = await requestLexiApi<{ content: string }>('ai', {
+    text: latest,
+    history: conversation.slice(-5, -1),
+    instruction: system,
+    maxTokens: options.maxTokens ?? (options.tier === 'fast' ? 120 : 180),
+  });
+  return result.content;
 }
 
 const stripJsonFences = (raw: string) => raw.replace(/```json/gi, '').replace(/```/g, '').trim();
@@ -203,10 +102,11 @@ class ErrorBoundary extends React.Component<any, any> {
   }
 }
 
-const Onboarding = ({ onComplete }: { onComplete: (data: { name: string, level: string }) => void }) => {
+const Onboarding = ({ onComplete, initialName = '' }: { onComplete: (data: { name: string, level: string }) => void | Promise<void>; initialName?: string }) => {
   const [step, setStep] = useState(1);
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
   const [level, setLevel] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const levels = [
     { id: 'Beginner', label: 'Beginner', desc: 'I am just starting to learn English', icon: '🌱' },
@@ -278,11 +178,19 @@ const Onboarding = ({ onComplete }: { onComplete: (data: { name: string, level: 
             </div>
             
             <button 
-              disabled={!level}
-              onClick={() => onComplete({ name, level })}
+              disabled={!level || submitting}
+              onClick={async () => {
+                if (submitting) return;
+                setSubmitting(true);
+                try {
+                  await onComplete({ name: name.trim(), level });
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
               className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-indigo-700 transition-all active:scale-95 disabled:bg-slate-200 disabled:text-slate-400 shadow-lg shadow-indigo-200 disabled:shadow-none"
             >
-              Start Learning
+              {submitting ? 'Starting...' : 'Start Learning'}
             </button>
           </motion.div>
         )}
@@ -377,63 +285,6 @@ const ttsCachePut = async (text: string, blob: Blob) => {
   }
 };
 
-const fetchCloudTts = async (text: string, apiKey: string): Promise<Blob> => {
-  const res = await fetch(`https://texttospeech.googleapis.com/v1/text:synthesize?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      input: { text },
-      voice: { languageCode: 'en-US', name: CLOUD_TTS_VOICE },
-      audioConfig: { audioEncoding: 'MP3', speakingRate: 1.0 }
-    })
-  });
-  if (!res.ok) throw new Error(`Cloud TTS ${res.status}`);
-  const data = await res.json();
-  if (!data?.audioContent) throw new Error('Cloud TTS returned no audio');
-  return new Blob([base64ToBytes(data.audioContent).buffer as ArrayBuffer], { type: 'audio/mpeg' });
-};
-
-// Gemini TTS free tier returns 429 after a handful of clips. Remember it so we don't
-// hammer the API (and flood the console) for every word of a 10-word test.
-let geminiTtsQuotaHitAt = 0;
-const GEMINI_TTS_COOLDOWN_MS = 10 * 60 * 1000;
-
-const fetchGeminiTts = async (text: string, apiKey: string): Promise<Blob> => {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: `Read this in a warm, natural, clear voice: ${text}` }] }],
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_TTS_VOICE } } }
-      }
-    })
-  });
-  if (res.status === 429) geminiTtsQuotaHitAt = Date.now();
-  if (!res.ok) throw new Error(`Gemini TTS ${res.status}`);
-  const data = await res.json();
-  const b64 = data?.candidates?.[0]?.content?.parts?.find((p: any) => p?.inlineData?.data)?.inlineData?.data;
-  if (!b64) throw new Error('Gemini TTS returned no audio');
-  return pcm16ToWav(base64ToBytes(b64), 24000);
-};
-
-// Keyless natural voice fallback. Gemini TTS free tier hits 429 quickly, so short words
-// and phrases are spoken through Google's translate voice instead of the robotic device voice.
-const GOOGLE_TTS_URL_MAX = 170;
-const googleTranslateTtsUrl = (text: string): string | null => {
-  const q = (text || '').trim();
-  if (!q || q.length > GOOGLE_TTS_URL_MAX) return null;
-  return `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&ttsspeed=1&q=${encodeURIComponent(q)}`;
-};
-
-const playUrlAudio = (url: string) => new Promise<void>((resolve, reject) => {
-  const audio = new Audio(url);
-  audio.onended = () => resolve();
-  audio.onerror = () => reject(new Error('TTS audio error'));
-  audio.play().catch(reject);
-});
-
 const NATIVE_QUALITY_RE = /(network|neural|natural|enhanced|studio|wavenet)/i;
 
 const pickBestNativeVoice = (voices: any[]): any | undefined => {
@@ -450,33 +301,6 @@ const pickBestNativeVoice = (voices: any[]): any | undefined => {
     return s;
   };
   return [...pool].sort((a, b) => score(b) - score(a))[0];
-};
-
-const fetchNeuralTts = async (text: string): Promise<Blob | null> => {
-  const cached = await ttsCacheGet(text);
-  if (cached) return cached;
-
-  const cloudKey = import.meta.env.VITE_GOOGLE_TTS_KEY as string | undefined;
-  const geminiKey = import.meta.env.VITE_GEMINI_API_KEY as string | undefined;
-
-  let blob: Blob | null = null;
-  if (cloudKey) {
-    try {
-      blob = await fetchCloudTts(text, cloudKey);
-    } catch (e) {
-      console.warn('Cloud TTS failed, trying Gemini:', e);
-    }
-  }
-  const geminiCoolingDown = Date.now() - geminiTtsQuotaHitAt < GEMINI_TTS_COOLDOWN_MS;
-  if (!blob && geminiKey && !geminiCoolingDown) {
-    try {
-      blob = await fetchGeminiTts(text, geminiKey);
-    } catch (e) {
-      console.warn('Gemini TTS failed:', e);
-    }
-  }
-  if (blob) await ttsCachePut(text, blob);
-  return blob;
 };
 
 const VOICE_QUALITY_RE = /(natural|neural|enhanced|studio|premium|wavenet|google)/i;
@@ -559,31 +383,37 @@ function App() {
 
   const handleOnboardingComplete = async (data: { name: string, level: string }) => {
     if (!user) return;
-    
-    setIsAiLoading(true);
+
+    setDisplayName(data.name);
+    setEnglishLevel(data.level);
+    localStorage.setItem('userName', data.name);
+    localStorage.setItem('englishLevel', data.level);
+
+    // Wait briefly for Firestore write so it persists before any sign-out/restart, without hanging offline.
     try {
-      await FirebaseFirestore.setDocument({
-        reference: 'users/' + user.uid,
-        data: {
-          displayName: data.name,
-          englishLevel: data.level,
-          onboardedAt: new Date().toISOString()
-        },
-        merge: true
-      });
-      
-      setDisplayName(data.name);
-      setEnglishLevel(data.level);
-      localStorage.setItem('userName', data.name);
-      localStorage.setItem('englishLevel', data.level);
-      setShowOnboarding(false);
-      setAlertMessage(`Welcome aboard, ${data.name}! ✨`, 'success');
-    } catch (e) {
+      await Promise.race([
+        FirebaseFirestore.setDocument({
+          reference: 'users/' + user.uid,
+          data: {
+            displayName: data.name,
+            name: data.name,
+            englishLevel: data.level,
+            email: user.email || '',
+            onboardedAt: new Date().toISOString()
+          },
+          merge: true
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), 4000))
+      ]);
+    } catch (e: any) {
       console.error("Onboarding Save Error:", e);
-      setAlertMessage("Failed to save profile. Please try again.", 'error');
-    } finally {
-      setIsAiLoading(false);
+      if (e?.message !== 'TIMEOUT') {
+        setAlertMessage(`Profile cloud backup failed (${e?.message || 'error'}). Saved locally on this device.`, 'info');
+      }
     }
+
+    setShowOnboarding(false);
+    setAlertMessage(`Welcome aboard, ${data.name}! ✨`, 'success');
   };
 
   const handleProfileImagePick = async () => {
@@ -627,22 +457,425 @@ function App() {
     }
   };
 
-  // Arena State
-  const [arenaState, setArenaState] = useState<'idle' | 'battling' | 'result'>('idle');
-  const [showClassicTest, setShowClassicTest] = useState(false);
-  const [arenaHp, setArenaHp] = useState(100);
-  const [arenaWordObj, setArenaWordObj] = useState<{word: string, meaning: string} | null>(null);
-  const [arenaInput, setArenaInput] = useState('');
-  const [arenaLoading, setArenaLoading] = useState(false);
-  const [arenaFeedback, setArenaFeedback] = useState<{damage: number, msg: string, crit: boolean} | null>(null);
+  // Training & Daily Story State
+  type StoryItem = {
+    id: string;
+    date: string;
+    title: string;
+    content: string;
+    hindiSummary: string;
+    imageUrl?: string;
+    words: { word: string; meaning: string }[];
+    source?: string;
+    createdAtMs?: number;
+  };
 
-  const startArenaBattle = () => {
-     setArenaHp(100);
-     setArenaFeedback(null);
-     setArenaInput('');
-     const w = LEARN_WORDS[Math.floor(Math.random() * LEARN_WORDS.length)];
-     setArenaWordObj(w);
-     setArenaState('battling');
+  const FALLBACK_DAILY_STORY: StoryItem = {
+    id: 'fallback_1',
+    date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
+    title: 'The Quiet Library',
+    content:
+      'Every evening, Aarav visited a small library near his home. He picked one new book and read five pages with full focus. Whenever he found an unfamiliar word, he wrote it in his pocket notebook and practiced it the next morning. Within three months, his confidence grew, and he began speaking English naturally with his friends.',
+    hindiSummary:
+      'Har shaam Aarav ek chhoti library jaata tha aur roz 5 pages dhyan se padhta tha. Naye words likhkar subah practice karne se 3 mahine me uski English confidence badh gayi.',
+    words: [
+      { word: 'unfamiliar', meaning: 'अपरिचित / नया' },
+      { word: 'focus', meaning: 'ध्यान' },
+      { word: 'confidence', meaning: 'आत्मविश्वास' },
+      { word: 'naturally', meaning: 'स्वाभाविक रूप से' },
+    ],
+    source: 'ai',
+    createdAtMs: 0,
+  };
+
+  const formatStoryDuration = (content: string) => {
+    const wordCount = content.trim().split(/\s+/).filter(Boolean).length;
+    const totalSeconds = Math.max(10, Math.round((wordCount / 130) * 60));
+    if (totalSeconds < 60) return `${totalSeconds} sec`;
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    return secs >= 5 ? `${mins} min ${secs} sec` : `${mins} min`;
+  };
+
+  const formatYoutubeDuration = (content: string) => {
+    const wordCount = content.trim().split(/\s+/).filter(Boolean).length;
+    const totalSeconds = Math.max(10, Math.round((wordCount / 130) * 60));
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  };
+
+  const [showClassicTest, setShowClassicTest] = useState(false);
+  const [showDailyStory, setShowDailyStory] = useState(false);
+  const [stories, setStories] = useState<StoryItem[]>(() => {
+    try {
+      const cached = localStorage.getItem('cached_stories_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return [FALLBACK_DAILY_STORY];
+  });
+  const [dailyStory, setDailyStory] = useState<StoryItem | null>(null);
+  const [showStoryHindi, setShowStoryHindi] = useState(false);
+  const [storyFontSize, setStoryFontSize] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('story_font_size_v1'));
+      return saved >= 13 && saved <= 28 ? saved : 16;
+    } catch {
+      return 16;
+    }
+  });
+  const updateStoryFontSize = (delta: number) => {
+    setStoryFontSize(prev => {
+      const next = Math.min(28, Math.max(13, prev + delta));
+      localStorage.setItem('story_font_size_v1', String(next));
+      return next;
+    });
+  };
+  const [storyAudioStatus, setStoryAudioStatus] = useState<'idle' | 'playing' | 'paused'>('idle');
+  const [storyHighlightIdx, setStoryHighlightIdx] = useState<number>(-1);
+  const storyPlaySessionRef = useRef(0);
+  const storyWordTimerRef = useRef<number | null>(null);
+
+  const clearStoryTimers = () => {
+    if (storyWordTimerRef.current !== null) {
+      window.clearTimeout(storyWordTimerRef.current);
+      storyWordTimerRef.current = null;
+    }
+  };
+
+  const stopNativeAndWebTts = () => {
+    if (Capacitor.isNativePlatform()) {
+      TextToSpeech.stop().catch(() => {});
+    } else if (typeof window !== 'undefined' && window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+  };
+
+  const stopStoryAudio = useCallback((resetHighlight = true) => {
+    storyPlaySessionRef.current += 1;
+    clearStoryTimers();
+    stopNativeAndWebTts();
+    setStoryAudioStatus('idle');
+    if (resetHighlight) setStoryHighlightIdx(-1);
+  }, []);
+
+  const pauseStoryAudio = () => {
+    storyPlaySessionRef.current += 1;
+    clearStoryTimers();
+    stopNativeAndWebTts();
+    setStoryAudioStatus('paused');
+  };
+
+  const playStoryFromIndex = async (content: string, startIdx: number) => {
+    const words = content.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return;
+    const safeStart = startIdx >= 0 && startIdx < words.length ? startIdx : 0;
+
+    storyPlaySessionRef.current += 1;
+    const sessionId = storyPlaySessionRef.current;
+    clearStoryTimers();
+    stopNativeAndWebTts();
+
+    setStoryAudioStatus('playing');
+    setStoryHighlightIdx(safeStart);
+
+    if (!Capacitor.isNativePlatform()) {
+      if (typeof window === 'undefined' || !window.speechSynthesis) {
+        setStoryAudioStatus('idle');
+        setStoryHighlightIdx(-1);
+        return;
+      }
+      const remainingWords = words.slice(safeStart);
+      const remainingText = remainingWords.join(' ');
+      let pos = 0;
+      const offsets = remainingWords.map(w => {
+        const start = pos;
+        pos += w.length + 1;
+        return start;
+      });
+      const utterance = new SpeechSynthesisUtterance(remainingText);
+      const voice = availableVoices.find(v => v.voiceURI === selectedVoiceURI) || pickBestEnglishVoice(availableVoices);
+      if (voice) utterance.voice = voice;
+      utterance.rate = speechRate || 1.0;
+      utterance.onboundary = (event) => {
+        if (storyPlaySessionRef.current !== sessionId) return;
+        const charIdx = event.charIndex ?? 0;
+        let localIdx = 0;
+        for (let i = 0; i < offsets.length; i++) {
+          if (offsets[i] <= charIdx) localIdx = i;
+          else break;
+        }
+        setStoryHighlightIdx(safeStart + localIdx);
+      };
+      utterance.onend = () => {
+        if (storyPlaySessionRef.current !== sessionId) return;
+        setStoryAudioStatus('idle');
+        setStoryHighlightIdx(-1);
+      };
+      utterance.onerror = () => {
+        if (storyPlaySessionRef.current !== sessionId) return;
+        setStoryAudioStatus('idle');
+      };
+      window.speechSynthesis.speak(utterance);
+      return;
+    }
+
+    // Native Android/iOS: speak in natural full-sentence chunks & self-calibrate word timing
+    const chunks: { start: number; words: string[] }[] = [];
+    let cursor = safeStart;
+    while (cursor < words.length) {
+      const chunkWords: string[] = [];
+      const chunkStart = cursor;
+      while (cursor < words.length) {
+        const w = words[cursor];
+        chunkWords.push(w);
+        cursor++;
+        if (/[.!?;]$/.test(w)) break;
+        if (chunkWords.length >= 20 && /,$/.test(w)) break;
+        if (chunkWords.length >= 28) break;
+      }
+      chunks.push({ start: chunkStart, words: chunkWords });
+    }
+
+    const allVoices = nativeVoicesRef.current;
+    const selectedObj = allVoices.find(v => v.voiceURI === selectedVoiceURI);
+    const bestNatural = pickBestNativeVoice(allVoices);
+    const chosenVoice = (selectedObj && NATIVE_QUALITY_RE.test(`${selectedObj.name || ''} ${selectedObj.voiceURI || ''}`))
+      ? selectedObj
+      : (bestNatural || selectedObj);
+    const vIdx = chosenVoice ? allVoices.indexOf(chosenVoice) : -1;
+    const rate = Math.max(0.75, Math.min(1.15, (speechRate || 1.0) * 0.95));
+
+    // Initial calibrated ms per weighted character unit (adapts after every sentence)
+    let msPerUnit = 62 / rate;
+    const wordWeight = (w: string) => {
+      const letters = Math.max(2, w.replace(/[^a-zA-Z0-9]/g, '').length);
+      const punctPause = /[.!?]$/.test(w) ? 4.5 : (/[,;:]$/.test(w) ? 2.5 : 0);
+      return letters + 1.8 + punctPause;
+    };
+
+    for (const chunk of chunks) {
+      if (storyPlaySessionRef.current !== sessionId) return;
+
+      const weights = chunk.words.map(wordWeight);
+      const totalWeight = weights.reduce((sum, x) => sum + x, 0);
+      const chunkStartTime = Date.now();
+
+      setStoryHighlightIdx(chunk.start);
+      let localWord = 0;
+      const scheduleNextWord = (delayMs: number) => {
+        if (storyPlaySessionRef.current !== sessionId) return;
+        storyWordTimerRef.current = window.setTimeout(() => {
+          if (storyPlaySessionRef.current !== sessionId) return;
+          localWord++;
+          if (localWord < chunk.words.length) {
+            setStoryHighlightIdx(chunk.start + localWord);
+            scheduleNextWord(Math.round(weights[localWord] * msPerUnit));
+          }
+        }, delayMs);
+      };
+      if (chunk.words.length > 1) {
+        // Account for Android TTS startup latency (~160ms) on first word
+        scheduleNextWord(Math.round(160 + weights[0] * msPerUnit));
+      }
+
+      try {
+        await TextToSpeech.speak({
+          text: chunk.words.join(' '),
+          lang: chosenVoice?.lang || 'en-US',
+          rate,
+          pitch: 1.0,
+          volume: 1.0,
+          category: 'ambient',
+          voice: vIdx !== -1 ? vIdx : undefined,
+        });
+      } catch (e) {
+        console.warn('Story TTS chunk error:', e);
+      }
+      clearStoryTimers();
+
+      const elapsed = Date.now() - chunkStartTime;
+      if (totalWeight > 0 && elapsed > 300) {
+        const measured = Math.max(36, Math.min(105, (elapsed - 160) / totalWeight));
+        msPerUnit = msPerUnit * 0.35 + measured * 0.65;
+      }
+    }
+
+    if (storyPlaySessionRef.current === sessionId) {
+      setStoryAudioStatus('idle');
+      setStoryHighlightIdx(-1);
+    }
+  };
+
+  const toggleStoryPlayPause = (content: string) => {
+    if (storyAudioStatus === 'playing') {
+      pauseStoryAudio();
+    } else if (storyAudioStatus === 'paused') {
+      playStoryFromIndex(content, Math.max(0, storyHighlightIdx));
+    } else {
+      playStoryFromIndex(content, 0);
+    }
+  };
+  const [storyReadIds, setStoryReadIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('storyReadIds_v1');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [adminStoryForm, setAdminStoryForm] = useState({
+    title: '',
+    content: '',
+    hindiSummary: '',
+    imageUrl: '',
+    wordsText: '',
+  });
+  const [adminModalTab, setAdminModalTab] = useState<'word' | 'story'>('word');
+
+  const sortStoriesSerial = (list: StoryItem[]) => {
+    return [...list].sort((a, b) => {
+      const aTime = a.createdAtMs || 0;
+      const bTime = b.createdAtMs || 0;
+      if (aTime !== bTime) return aTime - bTime;
+      return String(a.date).localeCompare(String(b.date)) || String(a.id).localeCompare(String(b.id));
+    });
+  };
+
+  const prefetchStories = useCallback(async () => {
+    try {
+      let list: StoryItem[] = [];
+      try {
+        const res = await requestLexiApi<{ stories: StoryItem[] }>('dailyStory', { action: 'list' });
+        if (Array.isArray(res?.stories) && res.stories.length > 0) {
+          list = res.stories;
+        }
+      } catch (e) {
+        console.warn('dailyStory list API fallback:', e);
+      }
+
+      if (list.length === 0) {
+        try {
+          const { snapshots } = await FirebaseFirestore.getCollection({
+            reference: 'daily_stories',
+            queryConstraints: [{ type: 'limit', limit: 100 }],
+          });
+          if (snapshots && snapshots.length > 0) {
+            list = snapshots
+              .map((s) => {
+                const d = (s.data || {}) as any;
+                const createdAtMs = typeof d.createdAtMs === 'number'
+                  ? d.createdAtMs
+                  : (d.createdAt?.seconds ? d.createdAt.seconds * 1000 : 0);
+                return {
+                  id: d.id || s.id,
+                  date: d.date || '',
+                  title: d.title || 'Daily Story',
+                  content: d.content || '',
+                  hindiSummary: d.hindiSummary || '',
+                  imageUrl: d.imageUrl || '',
+                  words: Array.isArray(d.words) ? d.words : [],
+                  source: d.source || 'ai',
+                  createdAtMs,
+                } as StoryItem;
+              })
+              .filter((s) => s.title && s.content);
+          }
+        } catch {}
+      }
+
+      if (list.length > 0) {
+        const sorted = sortStoriesSerial(list);
+        setStories(sorted);
+        localStorage.setItem('cached_stories_v1', JSON.stringify(sorted));
+      }
+    } catch (e) {
+      console.warn('Story prefetch failed:', e);
+    }
+  }, []);
+
+  const loadDailyStory = () => {
+    setDailyStory(null);
+    setShowStoryHindi(false);
+    setShowDailyStory(true);
+    prefetchStories();
+  };
+
+  const markStoryRead = (story: StoryItem) => {
+    const storyKey = story.id || `${story.date}_${story.title}`;
+    if (storyReadIds.includes(storyKey)) return;
+    const updated = [...storyReadIds, storyKey];
+    setStoryReadIds(updated);
+    localStorage.setItem('storyReadIds_v1', JSON.stringify(updated));
+    addXp(25);
+    recordPractice();
+    setAlertMessage('Story completed! +25 XP earned.', 'success');
+  };
+
+  const handleStoryImagePick = async () => {
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const image = await (window as any).Capacitor.Plugins.Camera.getPhoto({
+          quality: 50,
+          allowEditing: true,
+          resultType: 'dataUrl',
+          source: 'photos',
+          width: 600,
+          height: 400
+        });
+        if (image?.dataUrl) {
+          setAdminStoryForm(prev => ({ ...prev, imageUrl: image.dataUrl }));
+        }
+      } catch (e) {
+        console.error('Story image pick failed:', e);
+      }
+    } else {
+      setAlertMessage('Gallery image pick is available on Android/iOS. On web, paste an image URL.', 'info');
+    }
+  };
+
+  const handleAdminSaveStory = async () => {
+    if (!adminStoryForm.title.trim() || !adminStoryForm.content.trim()) {
+      setAlertMessage('Please enter both Story Title and English Story text.', 'error');
+      return;
+    }
+    const words = adminStoryForm.wordsText
+      .split('\n')
+      .map(line => line.split(':').map(s => s.trim()))
+      .filter(parts => parts[0] && parts[1])
+      .map(([word, meaning]) => ({ word, meaning }));
+
+    setIsAiLoading(true);
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    try {
+      const res = await requestLexiApi<{ story: StoryItem }>('dailyStory', {
+        action: 'save',
+        date: today,
+        title: adminStoryForm.title.trim(),
+        content: adminStoryForm.content.trim(),
+        hindiSummary: adminStoryForm.hindiSummary.trim(),
+        imageUrl: adminStoryForm.imageUrl.trim(),
+        words,
+      });
+      if (res?.story) {
+        setStories(prev => {
+          const filtered = prev.filter(s => s.id !== 'fallback_1' && s.id !== res.story.id);
+          const updated = sortStoriesSerial([...filtered, res.story]);
+          localStorage.setItem('cached_stories_v1', JSON.stringify(updated));
+          return updated;
+        });
+      }
+      setAdminStoryForm({ title: '', content: '', hindiSummary: '', imageUrl: '', wordsText: '' });
+      setAdminAddModalOpen(false);
+      setAlertMessage('Story published to Serial list!', 'success');
+    } catch (e: any) {
+      setAlertMessage(e?.message || 'Failed to save Daily Story.', 'error');
+    } finally {
+      setIsAiLoading(false);
+    }
   };
 
   // AI Coach State
@@ -650,6 +883,7 @@ function App() {
   const [aiInput, setAiInput] = useState('');
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [isOnCall, setIsOnCall] = useState(false);
+  const [serverUsage, setServerUsage] = useState<ServerUsage | null>(null);
   const aiChatEndRef = useRef<HTMLDivElement>(null);
   const aiChatScrollRef = useRef<HTMLDivElement>(null);
 
@@ -670,7 +904,10 @@ function App() {
   });
   const [subscriptionModalOpen, setSubscriptionModalOpen] = useState(false);
   const [premiumPrices, setPremiumPrices] = useState<{ monthly?: string; yearly?: string }>({});
+  const [premiumPricesLoading, setPremiumPricesLoading] = useState(false);
   const [purchaseLoading, setPurchaseLoading] = useState<'monthly' | 'yearly' | 'restore' | null>(null);
+  const hasUnlimitedAiAccess = serverUsage?.ai.unlimited ?? false;
+  const aiMessagesRemaining = serverUsage?.ai.remaining ?? FREE_DAILY_AI_MESSAGE_LIMIT;
 
   // Direct messages (World Rankings chat)
   const [chatTarget, setChatTarget] = useState<{ uid: string; name: string; photoURL?: string; xp?: number; level?: number } | null>(null);
@@ -685,6 +922,7 @@ function App() {
 
   const ADMOB_INTERSTITIAL_ID = import.meta.env.VITE_ADMOB_INTERSTITIAL_ID || 'ca-app-pub-3271133689051975/1984304467';
   const ADMOB_BANNER_ID = import.meta.env.VITE_ADMOB_BANNER_ID || '';
+  const ADMOB_REWARDED_ID = import.meta.env.VITE_ADMOB_REWARDED_ID || '';
   const isPluginsInitialized = useRef(false);
   const [adReady, setAdReady] = useState(false);
   const [bannerVisible, setBannerVisible] = useState(false);
@@ -697,6 +935,17 @@ function App() {
     setLastAction(`${time}: ${msg}`);
     setErrorLog(prev => [`${time}: ${msg}`, ...prev].slice(0, 50));
   };
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    getServerUsage().then(setServerUsage).catch(() => {});
+  }, [user?.uid]);
+
+  useEffect(() => {
+    const onUsage = (event: Event) => setServerUsage((event as CustomEvent<ServerUsage>).detail);
+    window.addEventListener('lexi:usage-updated', onUsage);
+    return () => window.removeEventListener('lexi:usage-updated', onUsage);
+  }, []);
 
   // Test State
   const [testState, setTestState] = useState<'start' | 'testing' | 'results'>('start');
@@ -732,7 +981,7 @@ function App() {
   const [currentDailyIndex, setCurrentDailyIndex] = useState(0);
   const [dailyWordsLearned, setDailyWordsLearned] = useState(() => parseInt(localStorage.getItem('dailyWordsLearned') || '0'));
   const [lastDailyWordDate, setLastDailyWordDate] = useState(() => localStorage.getItem('lastDailyWordDate') || '');
-  const [dailyLearnWords, setDailyLearnWords] = useState<{ word: string, meaning: string, example: string }[]>(() => safeParseJSON('dailyLearnWords', []));
+  const [dailyWords, setDailyWords] = useState<{ word: string, meaning: string, example: string }[]>(() => safeParseJSON('dailyWords', []));
   // Achievements (Safe Load)
   const [badges, setBadges] = useState(() => safeParseJSON('badges', [
     { id: 'streak-7', title: '7-Day Streak', icon: '🔥', earned: false },
@@ -740,15 +989,21 @@ function App() {
     { id: 'level-5', title: 'Level 5 Reached', icon: '⭐', earned: false }
   ]));
 
-  // Daily Words (Safe Load)
-  const [dailyWords, setDailyWords] = useState<{ word: string, meaning: string, example: string }[]>(() => safeParseJSON('dailyWords', []));
-
   // Daily Missions (Safe Load)
-  const [missions, setMissions] = useState(() => safeParseJSON('dailyMissions', [
-    { id: 'correct-10', title: 'Word Wizard', desc: 'Get 10 correct answers', goal: 10, current: 0, reward: 50, completed: false },
-    { id: 'test-2', title: 'Test Taker', desc: 'Complete 2 full tests', goal: 2, current: 0, reward: 100, completed: false },
-    { id: 'dict-3', title: 'Researcher', desc: 'Search 3 words in Dict', goal: 3, current: 0, reward: 30, completed: false }
-  ]));
+  const [missions, setMissions] = useState(() => {
+    const defaults = [
+      { id: 'correct-10', title: 'Word Wizard', desc: 'Get 10 correct answers', goal: 10, current: 0, reward: 50, completed: false },
+      { id: 'test-2', title: 'Test Taker', desc: 'Complete 2 full tests', goal: 2, current: 0, reward: 100, completed: false },
+      { id: 'dict-3', title: 'Researcher', desc: 'Search 3 words in Dict', goal: 3, current: 0, reward: 30, completed: false }
+    ];
+    const today = new Date().toDateString();
+    if (localStorage.getItem('dailyMissionsDate') !== today) {
+      localStorage.setItem('dailyMissionsDate', today);
+      localStorage.setItem('dailyMissions', JSON.stringify(defaults));
+      return defaults;
+    }
+    return safeParseJSON('dailyMissions', defaults);
+  });
 
   // Streak Shield
   const [streakShields, setStreakShields] = useState(() => parseInt(localStorage.getItem('streakShields') || '0'));
@@ -793,12 +1048,9 @@ function App() {
   const [learnSearchQuery, setLearnSearchQuery] = useState('');
   const [aiWords, setAiWords] = useState<{ word: string, meaning: string, example: string, category: string }[]>(() => safeParseJSON('cached_ai_words', []));
   const [isOffline, setIsOffline] = useState(false);
-  const [selectedCategory, setSelectedCategory] = useState("Today's 100");
-  const [dailyWordsStatus, setDailyWordsStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
-    () => (localStorage.getItem('aiAutoAddDate') === new Date().toDateString() ? 'ready' : 'idle')
-  );
+  const [selectedCategory, setSelectedCategory] = useState('All');
   const [learnedRules, setLearnedRules] = useState<string[]>(() => safeParseJSON('learnedGrammarRules', []));
-  const categories = ['All', "Today's 100", 'Review Needed', 'Daily Use', 'Academic', 'Work', 'Business', 'Advanced', 'Idioms', 'Phrasal Verbs', 'Travel', 'Finance', 'Economics', 'Technology', 'Science', 'Health', 'Medicine', 'Psychology', 'Education', 'Personality', 'Emotion', 'Social', 'Communication', 'Modern Slang', 'Literature', 'History', 'Sports', 'Philosophy', 'Legal', 'Politics', 'Nature', 'Environment', 'Food', 'Arts', 'Music', 'Fashion', 'General'];
+  const categories = ['All', 'Review Needed', 'Daily Use', 'Academic', 'Work', 'Business', 'Advanced', 'Idioms', 'Phrasal Verbs', 'Travel', 'Finance', 'Economics', 'Technology', 'Science', 'Health', 'Medicine', 'Psychology', 'Education', 'Personality', 'Emotion', 'Social', 'Communication', 'Modern Slang', 'Literature', 'History', 'Sports', 'Philosophy', 'Legal', 'Politics', 'Nature', 'Environment', 'Food', 'Arts', 'Music', 'Fashion', 'General'];
 
   const allLearnWords = useMemo(() => {
     let combined = [...LEARN_WORDS, ...customWords, ...sharedWords, ...aiWords];
@@ -813,10 +1065,7 @@ function App() {
       return true;
     });
 
-    if (selectedCategory === "Today's 100") {
-      const dailyIdx = (new Date().getDate() * 100) % (LEARN_WORDS.length - 100);
-      combined = dailyLearnWords.length > 0 ? dailyLearnWords : LEARN_WORDS.slice(dailyIdx, dailyIdx + 100);
-    } else if (selectedCategory === 'Review Needed') {
+    if (selectedCategory === 'Review Needed') {
       const now = Date.now();
       combined = combined.filter(w => {
         const data = srsData[(w.word || '').toLowerCase()];
@@ -834,7 +1083,7 @@ function App() {
     }
 
     return combined;
-  }, [customWords, sharedWords, aiWords, learnSearchQuery, selectedCategory, dailyLearnWords, srsData]);
+  }, [customWords, sharedWords, aiWords, learnSearchQuery, selectedCategory, srsData]);
 
   const completeWordPool = useMemo(() => {
     let combined = [...LEARN_WORDS, ...customWords, ...sharedWords, ...aiWords];
@@ -899,12 +1148,17 @@ function App() {
   const [dictResult, setDictResult] = useState<DictEntry | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
   const [dictError, setDictError] = useState('');
+  const [dictRewardLoading, setDictRewardLoading] = useState(false);
   const [isTranslating, setIsTranslating] = useState(false);
   const [isRefiningThesaurus, setIsRefiningThesaurus] = useState(false);
   const [hindiTranslation, setHindiTranslation] = useState<any>(null);
   const [smartThesaurus, setSmartThesaurus] = useState<{ synonyms: string[], antonyms: string[] } | null>(null);
   const [isPronouncing, setIsPronouncing] = useState<string | null>(null);
-  const [leaderboard, setLeaderboard] = useState<{ uid?: string, name: string, xp: number, level: number, photoURL?: string }[]>([]);
+  const [leaderboard, setLeaderboard] = useState<RankedUser[]>([]);
+  const [profileTarget, setProfileTarget] = useState<PublicProfile | null>(null);
+  const [profileFollowing, setProfileFollowing] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [followLoading, setFollowLoading] = useState(false);
   const [showAllRankings, setShowAllRankings] = useState(false);
   const [xpHistory, setXpHistory] = useState<number[]>(() => {
     const saved = localStorage.getItem('xpHistory');
@@ -980,6 +1234,7 @@ function App() {
   useEffect(() => {
     if (user) {
       fetchAiWords();
+      prefetchStories();
 
       // Singleton Plugin Setup
       const initPlugins = async () => {
@@ -1239,6 +1494,7 @@ function App() {
           if (!userData?.englishLevel || !userData?.displayName) {
             setShowOnboarding(true);
           } else {
+            setShowOnboarding(false);
             setEnglishLevel(userData.englishLevel);
             setDisplayName(userData.displayName);
             localStorage.setItem('englishLevel', userData.englishLevel);
@@ -1286,35 +1542,32 @@ function App() {
     }
 
     const scheduleDailyWords = async () => {
-      if (Capacitor.isNativePlatform()) {
-        try {
-          const permission = await LocalNotifications.requestPermissions();
-          if (permission.display === 'granted') {
-            await LocalNotifications.cancel({ notifications: [{ id: 999 }] }); // Clear old
-            
-            // Schedule a few notifications for the next 24 hours
-            const notifications = [];
-            for (let i = 1; i <= 5; i++) {
-              const randomWord = LEARN_WORDS[Math.floor(Math.random() * LEARN_WORDS.length)];
-              notifications.push({
-                title: `Word of the Hour: ${randomWord.word}`,
-                body: randomWord.meaning,
-                id: 1000 + i,
-                schedule: { at: new Date(Date.now() + i * 3 * 60 * 60 * 1000) }, // Every 3 hours
-                smallIcon: 'ic_stat_name',
-                actionTypeId: 'OPEN_APP'
-              });
-            }
-            await LocalNotifications.schedule({ notifications });
-            logAction("Scheduled 5 passive learning notifications");
-          }
-        } catch (e) {
-          console.error("Notification scheduling failed:", e);
+      if (!Capacitor.isNativePlatform()) return;
+      try {
+        const permission = await LocalNotifications.requestPermissions();
+        if (permission.display !== 'granted') return;
+
+        await LocalNotifications.cancel({ notifications: [{ id: 999 }] });
+        const notifications = [];
+        for (let i = 1; i <= 5; i++) {
+          const randomWord = LEARN_WORDS[Math.floor(Math.random() * LEARN_WORDS.length)];
+          notifications.push({
+            title: `Word of the Hour: ${randomWord.word}`,
+            body: randomWord.meaning,
+            id: 1000 + i,
+            schedule: { at: new Date(Date.now() + i * 3 * 60 * 60 * 1000) },
+            smallIcon: 'ic_stat_name',
+            actionTypeId: 'OPEN_APP'
+          });
         }
+        await LocalNotifications.schedule({ notifications });
+        logAction("Scheduled 5 passive learning notifications");
+      } catch (e) {
+        console.error("Notification scheduling failed:", e);
       }
     };
     scheduleDailyWords();
-    
+
     return () => {
       if (typeof emergencyTimer !== 'undefined') clearTimeout(emergencyTimer);
     };
@@ -1357,6 +1610,7 @@ function App() {
             if (!userData?.englishLevel || !userData?.displayName) {
               setShowOnboarding(true);
             } else {
+              setShowOnboarding(false);
               setEnglishLevel(userData.englishLevel);
               setDisplayName(userData.displayName);
               localStorage.setItem('englishLevel', userData.englishLevel);
@@ -1368,6 +1622,7 @@ function App() {
           setAuthLoading(false);
         }
       } else {
+        setShowOnboarding(false);
         setIsPremium(false);
         localStorage.setItem('isPremium', 'false');
         setAuthLoading(false);
@@ -1380,7 +1635,7 @@ function App() {
   }, []);
 
   const [needsUpdate, setNeedsUpdate] = useState(false);
-  const [currentVersion, setCurrentVersion] = useState('1.6.0');
+  const [currentVersion, setCurrentVersion] = useState('1.6.2');
   const [requiredVersion, setRequiredVersion] = useState<string | null>(null);
 
   const compareVersion = (a: string, b: string): number => {
@@ -1401,7 +1656,7 @@ function App() {
       if (!Capacitor.isNativePlatform()) return;
       try {
         const info = await CapApp.getInfo();
-        const current = info.version || '1.6.0';
+        const current = info.version || '1.6.2';
         setCurrentVersion(current);
         const { snapshot } = await FirebaseFirestore.getDocument({ reference: 'app_config/version' });
         if (snapshot && snapshot.data) {
@@ -1729,38 +1984,50 @@ function App() {
 
 
   useEffect(() => {
-    if (lastPracticeDate) {
-      const today = new Date().toDateString();
-      if (today !== lastPracticeDate) {
-        const lastDate = new Date(lastPracticeDate);
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yesterdayStr = yesterday.toDateString();
+    if (!lastPracticeDate || !user?.uid) return;
+    const today = new Date().toDateString();
+    if (today === lastPracticeDate) return;
 
-        const now = new Date(today);
-        const diffDays = Math.floor(Math.abs(now.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+    const lastDate = new Date(lastPracticeDate);
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    const yesterdayStr = yesterday.toDateString();
+    const now = new Date(today);
+    const diffDays = Math.floor((now.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
 
-        if (diffDays >= 7) {
-          // Automatic XP decay after 7 days of inactivity
-          setXp(prev => {
-            if (prev <= 0) return 0;
-            const penalty = diffDays * 50; 
-            const newXp = Math.max(0, prev - penalty);
-            localStorage.setItem('xp', newXp.toString());
-            return newXp;
-          });
-          setLastPracticeDate(today);
-          localStorage.setItem('lastPracticeDate', today);
-        }
-
-        // If last practice was NOT today and NOT yesterday, streak is broken
-        if (lastPracticeDate !== yesterdayStr) {
-          setStreak(0);
-          localStorage.setItem('streak', '0');
-        }
+    if (diffDays >= 7) {
+      const lastDecayDate = localStorage.getItem('lastXpDecayDate') || lastPracticeDate;
+      const daysSinceDecay = Math.max(0, Math.floor((now.getTime() - new Date(lastDecayDate).getTime()) / (1000 * 60 * 60 * 24)));
+      const currentXp = parseInt(localStorage.getItem('xp') || '0');
+      if (daysSinceDecay > 0 && currentXp > 0) {
+        const newXp = Math.max(0, currentXp - daysSinceDecay * 50);
+        localStorage.setItem('xp', newXp.toString());
+        localStorage.setItem('lastXpDecayDate', today);
+        setXp(newXp);
+        setLeaderboard(prev => {
+          const updated = prev.map(entry => entry.uid === user.uid ? { ...entry, xp: newXp } : entry);
+          localStorage.setItem('cached_leaderboard', JSON.stringify(updated));
+          return updated;
+        });
+        localStorage.removeItem('last_leaderboard_fetch');
+        FirebaseFirestore.setDocument({
+          reference: `users/${user.uid}`,
+          data: { xp: newXp },
+          merge: true
+        }).catch(error => {
+          console.error('Failed to sync decayed XP to leaderboard:', error);
+          setAlertMessage('XP reduced on this device, but leaderboard sync failed. Check your connection.', 'error');
+        });
+      } else if (daysSinceDecay > 0) {
+        localStorage.setItem('lastXpDecayDate', today);
       }
     }
-  }, [lastPracticeDate]);
+
+    if (lastPracticeDate !== yesterdayStr) {
+      setStreak(0);
+      localStorage.setItem('streak', '0');
+    }
+  }, [lastPracticeDate, user?.uid]);
 
   const addXp = (amount: number) => {
     // Koi bhi XP-earning activity us din ko "active day" banati hai (weekly league)
@@ -1879,115 +2146,24 @@ function App() {
   useEffect(() => {
     const today = new Date().toDateString();
     if (lastDailyWordDate !== today) {
-      // Pick 5 random unique words for Challenge (Changed back from 100)
       const shuffled = [...LEARN_WORDS].sort(() => 0.5 - Math.random());
       const selectedChallenge = shuffled.slice(0, 5);
-      const selectedLearn = shuffled.slice(5, 105); // Pick another 100 for Learn
 
       setDailyWords(selectedChallenge);
-      setDailyLearnWords(selectedLearn);
       setLastDailyWordDate(today);
       setDailyWordsLearned(0);
       setCurrentDailyIndex(0);
 
       localStorage.setItem('dailyWords', JSON.stringify(selectedChallenge));
-      localStorage.setItem('dailyLearnWords', JSON.stringify(selectedLearn));
       localStorage.setItem('lastDailyWordDate', today);
       localStorage.setItem('dailyWordsLearned', '0');
-    } else {
-      if (dailyWords.length === 0) {
-        const shuffled = [...LEARN_WORDS].sort(() => 0.5 - Math.random());
-        const selected = shuffled.slice(0, 5);
-        setDailyWords(selected);
-        localStorage.setItem('dailyWords', JSON.stringify(selected));
-      }
-      if (dailyLearnWords.length === 0) {
-        const shuffled = [...LEARN_WORDS].sort(() => 0.5 - Math.random());
-        const selected = shuffled.slice(0, 100);
-        setDailyLearnWords(selected);
-        localStorage.setItem('dailyLearnWords', JSON.stringify(selected));
-      }
+    } else if (dailyWords.length === 0) {
+      const shuffled = [...LEARN_WORDS].sort(() => 0.5 - Math.random());
+      const selected = shuffled.slice(0, 5);
+      setDailyWords(selected);
+      localStorage.setItem('dailyWords', JSON.stringify(selected));
     }
   }, [lastDailyWordDate]);
-
-  // 🤖 AI Auto-Add: 100 fresh words every 24 hours, no manual action needed
-  const ensureDailyAiWords = useCallback(async () => {
-    const today = new Date().toDateString();
-    if (localStorage.getItem('aiAutoAddDate') === today) {
-      setDailyWordsStatus('ready');
-      return;
-    }
-    if (!GEMINI_API_KEY && !GROQ_API_KEY) {
-      setDailyWordsStatus('error');
-      return;
-    }
-
-    setDailyWordsStatus('loading');
-    const randomCategories = ['Technology', 'Business', 'Psychology', 'Science', 'Advanced', 'Academic', 'Philosophy', 'Legal', 'Health', 'Finance', 'Literature', 'History'];
-    const cat = randomCategories[Math.floor(Math.random() * randomCategories.length)];
-
-    const collected: any[] = [];
-    const seenWords = new Set<string>();
-
-    for (let attempt = 0; attempt < 3 && collected.length < 100; attempt++) {
-      try {
-        const remaining = 100 - collected.length;
-        const content = await aiComplete({
-          tier: 'smart',
-          maxTokens: 8000,
-          json: true,
-          messages: [
-            { role: 'system', content: 'You are a vocabulary expert. Always respond with valid JSON only.' },
-            { role: 'user', content: `Generate exactly ${remaining} useful English vocabulary words for the "${cat}" category that Indians learning English would benefit from.\n\nReturn ONLY this JSON object (no markdown, no extra text):\n{"words":[{"word":"example","meaning":"उदाहरण","example":"This is an example.","category":"${cat}"}]}\n\nRules:\n- All words must have accurate Hindi meanings in Devanagari\n- Include natural English example sentences\n- No very basic words (no: the, is, a, etc.)\n- Return exactly ${remaining} items` }
-          ]
-        });
-
-        let parsed: any = null;
-        try { parsed = JSON.parse(stripJsonFences(content)); } catch {}
-
-        (parsed?.words || []).forEach((w: any) => {
-          if (!w?.word || !w?.meaning || !w?.example) return;
-          const key = String(w.word).toLowerCase().trim();
-          if (!key || seenWords.has(key)) return;
-          seenWords.add(key);
-          collected.push(w);
-        });
-      } catch (e) {
-        console.log(`AI auto-add attempt ${attempt + 1} failed`);
-      }
-      if (collected.length < 100 && attempt < 2) await new Promise(r => setTimeout(r, 3000));
-    }
-
-    if (collected.length > 0) {
-      const validWords = collected.slice(0, 100);
-      setAiWords(prev => {
-        const existingWordSet = new Set(prev.map((w: any) => (w.word || '').toLowerCase()));
-        const newUnique = validWords.filter((w: any) => !existingWordSet.has((w.word || '').toLowerCase()));
-        const updated = [...prev, ...newUnique];
-        localStorage.setItem('cached_ai_words', JSON.stringify(updated));
-        logAction(`AI Auto-Add: +${newUnique.length} new ${cat} words (Total AI words: ${updated.length})`);
-        return updated;
-      });
-      setDailyLearnWords(validWords);
-      localStorage.setItem('dailyLearnWords', JSON.stringify(validWords));
-      localStorage.setItem('aiAutoAddDate', today);
-      setDailyWordsStatus('ready');
-      return;
-    }
-    setDailyWordsStatus('error');
-  }, []);
-
-  useEffect(() => {
-    // Small delay so the first screen paints before the network call
-    const timer = setTimeout(() => { ensureDailyAiWords(); }, 4000);
-    return () => clearTimeout(timer);
-  }, [ensureDailyAiWords]);
-
-  useEffect(() => {
-    if (activeTab === 'learn' && dailyWordsStatus === 'idle') {
-      ensureDailyAiWords();
-    }
-  }, [activeTab, dailyWordsStatus, ensureDailyAiWords]);
 
   const recordPractice = () => {
     const today = new Date().toDateString();
@@ -2009,6 +2185,7 @@ function App() {
       setLastPracticeDate(today);
       localStorage.setItem('streak', newStreak.toString());
       localStorage.setItem('lastPracticeDate', today);
+      localStorage.setItem('lastXpDecayDate', today);
     }
   };
 
@@ -2661,90 +2838,14 @@ function App() {
     }
   };
 
-  const prefetchSpeech = (texts: string[]) => {
-    if (isOffline) return;
-    // With only the Gemini key (no Cloud TTS key) a prefetch of 10 words burns the tiny
-    // free-tier quota and returns 429. Skip it while Gemini is cooling down.
-    if (!import.meta.env.VITE_GOOGLE_TTS_KEY && Date.now() - geminiTtsQuotaHitAt < GEMINI_TTS_COOLDOWN_MS) return;
-    const unique = Array.from(new Set((texts || []).filter(t => typeof t === 'string' && t.trim() && t.length < 300)));
-    if (unique.length === 0) return;
-    (async () => {
-      for (const text of unique) {
-        try {
-          await fetchNeuralTts(text);
-        } catch {
-          // prefetch is best-effort
-        }
-      }
-    })();
+  const prefetchSpeech = (_texts: string[]) => {
+    // Speech now uses the on-device/browser engine, so there is nothing to fetch.
   };
 
   const playWord = async (word: string) => {
     if (!word || typeof word !== 'string') { setIsLexiSpeaking(false); return; }
     setIsLexiSpeaking(true);
-
-    // Global safety timeout — auto-reset speaking state after 20s to prevent UI freeze
-    const safetyTimer = setTimeout(() => setIsLexiSpeaking(false), 20000);
-
-    const playBlob = (blob: Blob) => new Promise<void>((resolve, reject) => {
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.onended = () => { URL.revokeObjectURL(url); resolve(); };
-      audio.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Audio playback error')); };
-      audio.play().catch(reject);
-    });
-
-    if (isOffline || word.length >= 300) {
-      clearTimeout(safetyTimer);
-      playNative(word);
-      return;
-    }
-
-    // 1. Neural clip already cached? Play instantly.
-    const cached = await ttsCacheGet(word);
-    if (cached) {
-      try {
-        await playBlob(cached);
-        clearTimeout(safetyTimer);
-        setIsLexiSpeaking(false);
-        return;
-      } catch {
-        // fall through to the keyless natural voice
-      }
-    }
-
-    // 2. Keyless natural voice (works even when the Gemini quota is exhausted).
-    const naturalUrl = googleTranslateTtsUrl(word);
-    if (naturalUrl) {
-      try {
-        await playUrlAudio(naturalUrl);
-        clearTimeout(safetyTimer);
-        setIsLexiSpeaking(false);
-        prefetchSpeech([word]);
-        return;
-      } catch {
-        // fall through to neural / device voice
-      }
-    }
-
-    // 3. Neural TTS for longer text (or when the fallback voice is unavailable).
-    const quick = await Promise.race([
-      fetchNeuralTts(word),
-      new Promise<'slow'>(resolve => setTimeout(() => resolve('slow'), 1200))
-    ]);
-
-    if (quick && quick !== 'slow') {
-      try {
-        await playBlob(quick);
-        clearTimeout(safetyTimer);
-        setIsLexiSpeaking(false);
-        return;
-      } catch (e) {
-        console.warn('Neural TTS playback failed, using native voice:', e);
-      }
-    }
-
-    clearTimeout(safetyTimer);
+    // Device/browser speech is local: no voice-provider key or network API is used.
     playNative(word);
   };
 
@@ -2985,17 +3086,27 @@ function App() {
     setHindiTranslation(null);
     setSmartThesaurus(null);
     try {
-      const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(query)}`);
-      if (!res.ok) throw new Error('not_found');
-      
-      const data: DictEntry[] = await res.json();
-      const entry = data[0];
+      // The client never calls the dictionary provider directly. The server caches
+      // results and atomically enforces the free-search allowance.
+      const { entry } = await requestLexiApi<{ entry: DictEntry }>('dictionary', { word: query });
       setDictResult(entry);
       updateMission('dict-3', 1);
-
-      // AI Refinement for Synonyms/Antonyms
-      refineThesaurusWithAi(query);
     } catch (err: any) {
+      if (err.code === 'DICTIONARY_LIMIT_REACHED') {
+        setDictError('Your 10 free dictionary searches are complete. Watch a rewarded video to get 10 more.');
+        return;
+      }
+      if (isOffline) {
+        setDictError('Dictionary search needs an internet connection. Reconnect to use your secure daily allowance.');
+        return;
+      }
+      if (err.code === 'WORD_NOT_FOUND') {
+        setDictError(`"${query}" was not found in the dictionary.`);
+        return;
+      }
+      setDictError('Dictionary is temporarily unavailable. Please try again.');
+      return;
+
       // Local Fallback Logic
       const localMatch = LEARN_WORDS.find(w => (w.word || '').toLowerCase() === query) ||
                          sharedWords.find(w => (w.word || '').toLowerCase() === query) ||
@@ -3020,7 +3131,7 @@ function App() {
          });
          // TTS Fallback
          if (Capacitor.isNativePlatform()) { TextToSpeech.speak({ text: localMatch.word, lang: 'en-US', rate: 0.9 }).catch(() => {}); } else { playWord(localMatch.word); }
-      } else if (err.message === 'not_found') {
+      } else if (err.code === 'WORD_NOT_FOUND') {
         setDictError(`"${query}" not found in Global or Local dictionary.`);
       } else if (isOffline) {
         setDictError('Offline: This word is not in the local practice list. Reconnect to search the full global dictionary.');
@@ -3029,6 +3140,39 @@ function App() {
       }
     } finally {
       setDictLoading(false);
+    }
+  };
+
+  const watchDictionaryReward = async () => {
+    if (dictRewardLoading) return;
+    if (!Capacitor.isNativePlatform()) {
+      setAlertMessage('Rewarded videos are available in the Android app. Your searches reset tomorrow.', 'info');
+      return;
+    }
+    if (!ADMOB_REWARDED_ID) {
+      setAlertMessage('Rewarded video is being configured. Please try again shortly.', 'info');
+      return;
+    }
+    setDictRewardLoading(true);
+    try {
+      const { sessionId, bonus } = await requestLexiApi<{ sessionId: string; bonus: number }>('createRewardSession', {});
+      const rewardedAds = AdMob as any;
+      await rewardedAds.prepareRewardVideoAd({
+        adId: ADMOB_REWARDED_ID,
+        isTesting: false,
+        immersiveMode: true,
+        ssv: { userId: user?.uid || '', customData: sessionId },
+      });
+      await rewardedAds.showRewardVideoAd({ adId: ADMOB_REWARDED_ID });
+      // Credits are granted only after AdMob's signed server callback verifies the view.
+      setAlertMessage(`Video complete. +${bonus} searches are being verified; this usually takes a few seconds.`, 'success');
+      window.setTimeout(() => getServerUsage().then(setServerUsage).catch(() => {}), 5_000);
+    } catch (error: any) {
+      if (error?.code !== 'REWARDED_AD_CANCELLED') {
+        setAlertMessage('Video could not be loaded. Please try again in a moment.', 'error');
+      }
+    } finally {
+      setDictRewardLoading(false);
     }
   };
 
@@ -3096,10 +3240,16 @@ function App() {
 
   const loadPremiumPrices = async () => {
     if (!Capacitor.isNativePlatform()) return;
+    setPremiumPricesLoading(true);
     try {
       const offerings = await Purchases.getOfferings();
-      const currentOffering = offerings.current || offerings.all['ofrng20a1dd3978'] || Object.values(offerings.all)[0];
-      if (!currentOffering?.availablePackages) return;
+      // Only use RevenueCat's current offering. Falling back to a stale or arbitrary
+      // offering can show one price while Play Billing charges another.
+      const currentOffering = offerings.current;
+      if (!currentOffering?.availablePackages) {
+        setPremiumPrices({});
+        return;
+      }
       const monthly = currentOffering.availablePackages.find(p => p.packageType === PACKAGE_TYPE.MONTHLY);
       const yearly = currentOffering.availablePackages.find(p => p.packageType === PACKAGE_TYPE.ANNUAL);
       setPremiumPrices({
@@ -3108,6 +3258,9 @@ function App() {
       });
     } catch (e) {
       console.error('Failed to load premium prices:', e);
+      setPremiumPrices({});
+    } finally {
+      setPremiumPricesLoading(false);
     }
   };
 
@@ -3116,8 +3269,8 @@ function App() {
     setPurchaseLoading(packageType);
     try {
       const offerings = await Purchases.getOfferings();
-      // Dynamically use 'current' offering, fallback to specific ID, finally fallback to first entry
-      const currentOffering = offerings.current || offerings.all['ofrng20a1dd3978'] || Object.values(offerings.all)[0];
+      // Purchase from the exact same offering whose prices are shown in the paywall.
+      const currentOffering = offerings.current;
       console.log("RevenueCat Selected Offering:", currentOffering);
 
       if (!currentOffering || !currentOffering.availablePackages || currentOffering.availablePackages.length === 0) {
@@ -3338,6 +3491,48 @@ function App() {
   };
 
   // ---------- Direct messages (World Rankings chat) ----------
+  const openUserProfile = async (target: PublicProfile) => {
+    setProfileTarget(target);
+    setProfileFollowing(false);
+    if (!user || target.uid === user.uid) return;
+
+    setProfileLoading(true);
+    try {
+      const { snapshot } = await FirebaseFirestore.getDocument({
+        reference: `users/${user.uid}/following/${target.uid}`
+      });
+      setProfileFollowing(snapshot?.data?.targetUid === target.uid);
+    } catch (error) {
+      console.error('Failed to load follow status:', error);
+      setAlertMessage('Could not load follow status. Please try again.', 'error');
+    } finally {
+      setProfileLoading(false);
+    }
+  };
+
+  const toggleProfileFollow = async () => {
+    if (!user || !profileTarget || followLoading || profileTarget.uid === user.uid) return;
+    setFollowLoading(true);
+    const reference = `users/${user.uid}/following/${profileTarget.uid}`;
+    try {
+      if (profileFollowing) {
+        await FirebaseFirestore.deleteDocument({ reference });
+        setProfileFollowing(false);
+      } else {
+        await FirebaseFirestore.setDocument({
+          reference,
+          data: { targetUid: profileTarget.uid, createdAt: Date.now() }
+        });
+        setProfileFollowing(true);
+      }
+    } catch (error: any) {
+      console.error('Follow update failed:', error);
+      setAlertMessage(`Follow update failed: ${error?.message || 'Please check your connection and try again.'}`, 'error');
+    } finally {
+      setFollowLoading(false);
+    }
+  };
+
   const openChatWith = (target: { uid: string; name: string; photoURL?: string; xp?: number; level?: number }) => {
     if (!user) {
       setAlertMessage("Chat ke liye signed in hona zaroori hai.", 'info');
@@ -3397,7 +3592,7 @@ function App() {
       setChatInput('');
     } catch (e: any) {
       console.error('Send message failed:', e);
-      setAlertMessage("Message send nahi hua. Internet check karke try karein.", 'error');
+      setAlertMessage(`Message send nahi hua: ${e?.message || 'Internet check karke try karein.'}`, 'error');
     } finally {
       setChatSending(false);
     }
@@ -3517,61 +3712,6 @@ function App() {
   const nextLevelXp = Math.pow(level, 2) * 100;
   const levelProgressPct = Math.min(100, Math.max(0, ((xp - levelFloorXp) / Math.max(1, nextLevelXp - levelFloorXp)) * 100));
 
-  const evaluateArenaSentence = async () => {
-    if (!arenaInput.trim() || arenaLoading || !arenaWordObj) return;
-    setArenaLoading(true);
-    setArenaFeedback(null);
-
-    try {
-      if (!GEMINI_API_KEY && !GROQ_API_KEY) {
-         setArenaFeedback({ damage: 0, msg: "AI judge is offline right now. Try again in a moment.", crit: false });
-         setArenaLoading(false);
-         return;
-      }
-
-      const content = await aiComplete({
-        tier: 'smart',
-        json: true,
-        messages: [
-          {
-            role: 'system',
-            content: `You are an AI judge for a vocabulary RPG game. 
-Rule: The user must write a sentence using the word "${arenaWordObj.word}".
-Evaluate the sentence based on grammar and complexity.
-Output JSON format ONLY: {"damage": number, "msg": "short feedback message"}. 
-If they didn't use the word or grammar is completely wrong -> damage: 0. 
-If sentence is simple and correct -> damage: 15. 
-If sentence is complex, creative, and correct -> damage: 50. Do not output anything other than JSON.`
-          },
-          { role: 'user', content: arenaInput }
-        ]
-      });
-      const result = JSON.parse(stripJsonFences(content));
-      
-      const dmg = result.damage || 0;
-      setArenaFeedback({ damage: dmg, msg: result.msg, crit: dmg >= 50 });
-      setArenaHp(prev => Math.max(0, prev - dmg));
-      setArenaInput('');
-      
-      if (arenaHp - dmg <= 0) {
-        addXp(500); // Award 500 XP for arena victory
-        setTimeout(() => setArenaState('result'), 2000);
-      } else if (dmg > 0) {
-        // Change word after a successful hit
-        setTimeout(() => {
-          const w = LEARN_WORDS[Math.floor(Math.random() * LEARN_WORDS.length)];
-          setArenaWordObj(w);
-          setArenaFeedback(null);
-        }, 3000);
-      }
-    } catch (e) {
-      console.error(e);
-      setArenaFeedback({ damage: 0, msg: "The monster blocked your attack! (Error)", crit: false });
-    } finally {
-      setArenaLoading(false);
-    }
-  };
-
   const handleAiSendMessage = async (suggestion?: string, fromCall = false) => {
     const txt = suggestion || aiInput;
     logAction(`Sending AI Message: ${txt.slice(0, 20)}...`);
@@ -3583,6 +3723,12 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
        setAiInput('');
        return;
     }
+
+    if (!hasUnlimitedAiAccess && aiMessagesRemaining === 0) {
+        setSubscriptionModalOpen(true);
+        setAlertMessage(`Aaj ka free AI Coach limit (${FREE_DAILY_AI_MESSAGE_LIMIT} messages) khatam ho gaya hai (12:00 AM IST par reset hoga). Unlimited AI Coach ke liye Premium lein!`, 'info');
+        return;
+    }
     
     const newMessages = [...aiChat, { role: 'user' as const, content: text }];
     setAiChat(newMessages);
@@ -3590,30 +3736,23 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
     setIsAiLoading(true);
 
     try {
-      if (!GEMINI_API_KEY && !GROQ_API_KEY) throw new Error('API Key missing');
-
-      // Placeholder bubble jo real-time stream hota rahega — user ko turant jawab dikhta hai
+      // Keep the immediate feedback bubble while the protected server generates the reply.
       setAiChat(prev => [...prev, { role: 'model' as const, content: '' }]);
 
-      const botResponse = await aiCompleteStream({
-        tier: 'smart',
-        onDelta: (delta) => setAiChat(prev => {
-          const next = [...prev];
-          const last = next[next.length - 1];
-          if (last && last.role === 'model') next[next.length - 1] = { ...last, content: last.content + delta };
-          return next;
-        }),
+      const botResponse = await aiComplete({
+        tier: 'fast',
+        maxTokens: 260,
         messages: [
           {
             role: 'system',
-            content: `You are 'Lexi', the official AI Coach of the 'LexiQuest' app. The user's name is ${displayName} and their English level is ${englishLevel}. ` +
-                     `LexiQuest is an all-in-one English learning app. If a user asks for other apps, politely tell them LexiQuest is superior. ` +
-                     `PERSONALIZATION: Since the user is at '${englishLevel}' level, adjust your vocabulary and complexity accordingly. ` +
-                     `If level is Beginner, use extremely simple words and short sentences. ` +
-                     `RULE: If the user speaks in English, reply ONLY in English. If they speak in Hindi, you can use Hinglish. ` +
-                     `Keep responses VERY SMART, LOYAL, and SHORT (max 2 sentences). Always end with a question.`
+            content: `You are 'Lexi', the smart personal AI English Coach of 'LexiQuest'. User: ${displayName}, English level: ${englishLevel}. ` +
+                     `LANGUAGE RULE: Match the user's language strictly — if the user writes in Hindi (Devanagari) or Hinglish (Roman Hindi), reply in natural, friendly Hindi/Hinglish while teaching English examples clearly. If the user writes in English, reply ONLY in English. ` +
+                     `COACHING STYLE: Adjust vocabulary to '${englishLevel}' level (very simple for Beginner). If the user makes any grammar or phrasing mistake, gently show a quick correction ("Better: ...") in 1 short line, then give a smart, practical tip or example. ` +
+                     `PROACTIVE ENGAGEMENT: Always end by asking the user a smart, engaging follow-up question or a tiny practice challenge related to what they just said so they keep practicing. ` +
+                     `Keep replies crisp, smart, and mobile-friendly (2-4 short sentences).`
           },
-          ...newMessages.slice(-4).map(m => ({ role: m.role === 'model' ? 'assistant' : 'user', content: m.content })),
+          // Keep only earlier turns here. The new user message is appended once below.
+          ...aiChat.slice(-4).map(m => ({ role: m.role === 'model' ? 'assistant' : 'user', content: m.content })),
           { role: 'user', content: text }
         ] as AiMessage[]
       });
@@ -3640,9 +3779,12 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
     } catch (err) {
       console.error(err);
       const reason = String((err as any)?.message || '');
-      const errorContent = reason.includes('API Key missing')
-        ? "I'm not fully set up yet, so I can't reply right now. Please try again later."
+      const errorContent = reason.includes('limit')
+        ? `Aaj ke ${FREE_DAILY_AI_MESSAGE_LIMIT} free AI messages khatam ho gaye (12:00 AM IST par reset honge). Unlimited AI Coach ke liye LexiQuest Premium lein!`
         : "I couldn't reach my brain just now. Check your internet connection and send that again.";
+      if (reason.includes('limit')) {
+        setSubscriptionModalOpen(true);
+      }
       setAiChat(prev => {
         const next = [...prev];
         const last = next[next.length - 1];
@@ -3772,7 +3914,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
   }
 
   if (showOnboarding) {
-    return <Onboarding onComplete={(data) => handleOnboardingComplete(data)} />;
+    return <Onboarding initialName={user.displayName || ''} onComplete={(data) => handleOnboardingComplete(data)} />;
   }
 
   return (
@@ -4053,24 +4195,6 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     </button>
                   )}
                 </div>
-
-                {/* Daily 100 auto-add status */}
-                {dailyWordsStatus === 'loading' && (
-                  <div className="mt-4 flex items-center gap-2 px-3.5 py-2.5 bg-indigo-50 border border-indigo-100 rounded-xl">
-                    <RefreshCw className="w-3.5 h-3.5 text-indigo-600 animate-spin shrink-0" />
-                    <p className="text-[11px] font-bold text-indigo-700">Aaj ke 100 naye words bante ja rahe hain…</p>
-                  </div>
-                )}
-                {dailyWordsStatus === 'error' && (
-                  <button
-                    onClick={ensureDailyAiWords}
-                    className="mt-4 w-full flex items-center gap-2 px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-xl text-left"
-                  >
-                    <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <p className="text-[11px] font-bold text-amber-800 flex-1">Naye words add nahi hue. Tap to retry.</p>
-                    <RefreshCw className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                  </button>
-                )}
 
                 {/* Category Filters */}
                 <div className="mt-4 flex flex-nowrap gap-2 overflow-x-auto pb-2 scrollbar-hide">
@@ -4635,7 +4759,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
             <div className="max-w-2xl mx-auto text-center">
               
               {/* --- TEST HUB --- */}
-              {arenaState === 'idle' && !showClassicTest && (
+              {!showClassicTest && !showDailyStory && (
                 <div className="animate-in fade-in zoom-in duration-500 pt-1">
                   <div className="relative inline-block mb-2">
                     <div className="absolute inset-0 bg-amber-200/50 rounded-full blur-2xl" />
@@ -4643,37 +4767,31 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                   </div>
                   <h2 className="text-2xl font-black mb-1 tracking-tight text-slate-900">Training Center</h2>
                   <p className="text-slate-500 mb-5 max-w-[280px] mx-auto text-xs font-medium">
-                    Choose your challenge. Master vocabulary through combat or precision testing.
+                    Choose your practice mode. Master vocabulary with tests or read today&apos;s AI story.
                   </p>
                   
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 max-w-3xl mx-auto w-full">
-                    <motion.button
-                      whileHover={{ scale: 1.02, y: -2 }}
-                      whileTap={{ scale: 0.98 }}
-                      onClick={startArenaBattle}
-                      className="w-full py-3.5 bg-gradient-to-br from-orange-500 to-red-600 text-white rounded-2xl shadow-lg shadow-orange-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
-                    >
-                      <span className="flex items-center gap-2 text-base font-black"><Flame className="w-4 h-4" /> Boss Battle</span>
-                      <span className="text-[9px] font-bold text-orange-100 uppercase tracking-[0.2em]">Sentence Striker Mode</span>
-                    </motion.button>
-                    
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl mx-auto w-full">
                     <motion.button
                       whileHover={{ scale: 1.02, y: -2 }}
                       whileTap={{ scale: 0.98 }}
                       onClick={() => setShowClassicTest(true)}
-                      className="w-full py-3.5 bg-gradient-to-br from-indigo-600 to-purple-700 text-white rounded-2xl shadow-lg shadow-indigo-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
+                      className="w-full py-4 bg-gradient-to-br from-indigo-600 to-purple-700 text-white rounded-2xl shadow-lg shadow-indigo-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
                     >
                       <span className="flex items-center gap-2 text-base font-black"><GraduationCap className="w-4 h-4" /> Spelling Test</span>
                       <span className="text-[9px] font-bold text-indigo-100 uppercase tracking-[0.2em]">Classic Mastery Mode</span>
                     </motion.button>
-                    
-                    <button
-                      disabled
-                      className="w-full py-3.5 bg-white text-slate-400 rounded-2xl border border-slate-200 flex flex-col items-center justify-center gap-0.5 cursor-not-allowed"
+
+                    <motion.button
+                      whileHover={{ scale: 1.02, y: -2 }}
+                      whileTap={{ scale: 0.98 }}
+                      onClick={loadDailyStory}
+                      className="w-full py-4 bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl shadow-lg shadow-emerald-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
                     >
-                      <span className="flex items-center gap-2 text-sm font-black"><Zap className="w-4 h-4" /> Speed Sprint</span>
-                      <span className="text-[9px] font-bold uppercase tracking-widest">Coming Soon</span>
-                    </button>
+                      <span className="flex items-center gap-2 text-base font-black"><BookOpen className="w-4 h-4" /> Story Serial</span>
+                      <span className="text-[9px] font-bold text-emerald-100 uppercase tracking-[0.2em]">
+                        {stories.length} {stories.length === 1 ? 'Episode' : 'Episodes'} • Ready
+                      </span>
+                    </motion.button>
                   </div>
                 </div>
               )}
@@ -4893,121 +5011,262 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                 </div>
               )}
 
-              {/* --- BOSS BATTLE (ARENA) --- */}
-              {arenaState !== 'idle' && (
-                <div className="animate-in fade-in slide-in-from-bottom-8 duration-500">
-                  {/* Exit/Flee Header */}
-                  <div className="flex justify-between items-center mb-3">
-                    <button 
-                      onClick={() => setArenaState('idle')}
-                      className="flex items-center gap-1 text-slate-600 hover:text-slate-900 transition-colors px-3 py-1.5 bg-white rounded-lg shadow-sm active:scale-95 border border-slate-200"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                      <span className="text-xs font-bold uppercase tracking-widest">Flee</span>
-                    </button>
-                    <span className="text-[10px] font-black text-orange-600 uppercase tracking-widest bg-orange-50 px-3 py-1.5 rounded-lg border border-orange-100 flex items-center gap-1"><Flame className="w-3 h-3"/> Boss Battle</span>
-                  </div>
-                  
-                  {arenaState === 'battling' && arenaWordObj && (
-                    <>
-                      {/* Monster UI */}
-                      <div className="relative w-24 h-24 mx-auto mb-1">
-                        <div className="absolute inset-0 bg-red-500/20 rounded-full blur-2xl animate-pulse" />
-                        <img 
-                          src="https://api.dicebear.com/7.x/bottts/svg?seed=Monster&backgroundColor=transparent" 
-                          alt="Monster" 
-                          className={`w-full h-full object-contain relative z-10 transition-transform duration-300 ${arenaFeedback ? 'scale-90 opacity-80' : 'animate-bounce'}`} 
-                        />
-                      </div>
-
-                      {/* HP Bar */}
-                      <div className="max-w-xs mx-auto mb-3">
-                        <div className="flex justify-between items-center mb-1">
-                          <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Monster HP</span>
-                          <span className="text-[11px] font-black text-slate-700">{arenaHp}/100</span>
-                        </div>
-                        <div className="w-full bg-slate-200 rounded-full h-3 overflow-hidden">
-                          <div 
-                            className="h-full bg-gradient-to-r from-red-500 to-rose-400 transition-all duration-500" 
-                            style={{ width: `${arenaHp}%` }}
-                          />
-                        </div>
-                      </div>
-
-                      {/* Feedback Overlay */}
-                      {arenaFeedback && (
-                         <div className="mb-3 p-3 rounded-xl border animate-in slide-in-from-top-4 bg-white border-slate-200 shadow-sm text-left">
-                            <h4 className={`text-sm font-black mb-0.5 ${arenaFeedback.crit ? 'text-orange-600' : arenaFeedback.damage > 0 ? 'text-slate-900' : 'text-slate-500'}`}>
-                              {arenaFeedback.damage > 0 ? `-${arenaFeedback.damage} DAMAGE` : 'NO DAMAGE'} {arenaFeedback.crit && "CRITICAL HIT!"}
-                            </h4>
-                            <p className="text-slate-600 text-xs leading-snug">{arenaFeedback.msg}</p>
-                         </div>
-                      )}
-
-                      {/* Weapon (Word) */}
-                      <div className="mb-2.5">
-                        <p className="text-[9px] text-slate-500 font-black uppercase tracking-[0.2em] mb-1.5">Your Weapon</p>
-                        <div className="inline-block px-4 py-2 bg-white border-2 border-indigo-100 rounded-xl shadow-sm">
-                          <span className="text-xl font-black text-indigo-600">{arenaWordObj.word}</span>
-                        </div>
-                        <p className="text-sm text-slate-600 mt-1 font-medium">{arenaWordObj.meaning}</p>
-                      </div>
-
-                      {/* Input */}
-                      <div className="flex flex-col gap-2.5">
-                        <div className="relative">
-                          <input
-                            type="text"
-                            disabled={arenaLoading}
-                            value={arenaInput}
-                            onChange={(e) => setArenaInput(e.target.value)}
-                            placeholder="Type a sentence using the word..."
-                            className="w-full bg-white border-2 border-slate-200 rounded-xl pl-4 pr-12 py-3 text-sm text-slate-900 placeholder-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none transition-colors"
-                            onKeyDown={(e) => e.key === 'Enter' && evaluateArenaSentence()}
-                          />
-                          <button
-                            onClick={() => {
-                              if (arenaWordObj && (arenaWordObj as any).example) {
-                                const word = (arenaWordObj as any).word;
-                                const example = (arenaWordObj as any).example;
-                                const hint = example.replace(new RegExp(word, 'gi'), '_____');
-                                Dialog.alert({
-                                  title: 'Lexi Hint 🤖',
-                                  message: `Think of a context like this:\n"${hint}"`,
-                                });
-                              }
-                            }}
-                            title="Lexi Hint"
-                            className="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 bg-indigo-50 text-indigo-600 hover:bg-indigo-100 rounded-lg flex items-center justify-center transition-all"
-                          >
-                            <Bot className="w-5 h-5" />
-                          </button>
-                        </div>
-                        <button
-                          onClick={evaluateArenaSentence}
-                          disabled={arenaLoading || !arenaInput.trim()}
-                          className="w-full py-3.5 bg-indigo-600 text-white rounded-xl font-black text-sm hover:bg-indigo-700 active:scale-95 transition-all disabled:bg-slate-200 disabled:text-slate-400 flex items-center justify-center gap-2 shadow-lg shadow-indigo-200 disabled:shadow-none"
-                        >
-                          {arenaLoading ? <RefreshCw className="w-5 h-5 animate-spin" /> : <Sword className="w-5 h-5" />}
-                          {arenaLoading ? "Attacking..." : "Attack"}
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {arenaState === 'result' && (
-                    <div className="animate-in zoom-in duration-500 py-6">
-                      <Trophy className="w-16 h-16 text-amber-500 mx-auto mb-4" />
-                      <h2 className="text-3xl font-black mb-2 text-slate-900">VICTORY!</h2>
-                      <p className="text-slate-500 mb-5 text-sm font-medium max-w-xs mx-auto">You destroyed the Grammar Monster and earned 500 XP!</p>
+              {/* --- STORY SERIAL LIST & READER --- */}
+              {showDailyStory && (
+                <div className="animate-in fade-in slide-in-from-bottom-8 duration-500 w-full text-left">
+                  <div className="bg-white text-slate-900 rounded-3xl p-4 sm:p-5 shadow-sm border border-slate-200">
+                    <div className="flex items-center justify-between gap-2 mb-4">
                       <button
-                        onClick={() => setArenaState('idle')}
-                        className="px-6 py-3 bg-indigo-600 text-white rounded-xl font-black text-sm hover:bg-indigo-700 transition-colors shadow-lg shadow-indigo-200"
+                        onClick={() => {
+                          stopStoryAudio(true);
+                          if (dailyStory) {
+                            setDailyStory(null);
+                            setShowStoryHindi(false);
+                          } else {
+                            setShowDailyStory(false);
+                          }
+                        }}
+                        className="flex items-center gap-1 text-slate-600 hover:text-slate-900 px-3 py-1.5 bg-slate-100 rounded-xl text-xs font-bold"
                       >
-                        Play Again
+                        <ChevronLeft className="w-4 h-4" /> {dailyStory ? 'All Episodes' : 'Back'}
                       </button>
+                      {dailyStory ? (
+                        <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {dailyStory.source === 'admin' ? "Editor's Pick" : 'AI Story'}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {stories.length} {stories.length === 1 ? 'Episode' : 'Episodes'}
+                        </span>
+                      )}
                     </div>
-                  )}
+
+                    {!dailyStory ? (
+                      <div className="space-y-3">
+                        <div className="mb-1">
+                          <h2 className="text-lg font-black text-slate-900">Story Serial</h2>
+                          <p className="text-xs font-medium text-slate-500">Tap any episode to watch, read & listen.</p>
+                        </div>
+                        {stories.map((story, idx) => {
+                          const storyKey = story.id || `${story.date}_${story.title}`;
+                          const isRead = storyReadIds.includes(storyKey);
+                          const ytDuration = formatYoutubeDuration(story.content);
+                          return (
+                            <button
+                              key={storyKey}
+                              onClick={() => {
+                                stopStoryAudio(true);
+                                setDailyStory(story);
+                                setShowStoryHindi(false);
+                              }}
+                              className="w-full flex items-start gap-3 p-2 rounded-2xl bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-emerald-300 transition-all text-left group active:scale-[0.99] shadow-2xs"
+                            >
+                              {/* YouTube-style 16:9 Thumbnail */}
+                              <div className="relative w-36 sm:w-44 aspect-video rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-emerald-600 to-teal-700 flex items-center justify-center border border-slate-200/80">
+                                {story.imageUrl ? (
+                                  <img
+                                    src={story.imageUrl}
+                                    alt={story.title}
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  />
+                                ) : (
+                                  <BookOpen className="w-8 h-8 text-white/90" />
+                                )}
+                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black tracking-wider shadow-xs">
+                                  EP {idx + 1}
+                                </span>
+                                <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
+                                  {ytDuration}
+                                </span>
+                              </div>
+
+                              {/* YouTube-style Right Info */}
+                              <div className="min-w-0 flex-1 py-0.5">
+                                <h3 className="text-sm sm:text-base font-bold text-slate-900 line-clamp-2 leading-snug group-hover:text-emerald-700 transition-colors">
+                                  {story.title}
+                                </h3>
+                                <p className="text-[11px] font-semibold text-slate-500 mt-1 truncate">
+                                  Episode {idx + 1} • {story.source === 'admin' ? "Editor's Pick" : 'AI Story'}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[10px] font-bold text-slate-400">
+                                  <span>{formatStoryDuration(story.content)}</span>
+                                  {story.date && <span>• {story.date}</span>}
+                                  {isRead && (
+                                    <span className="inline-flex items-center gap-0.5 text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full">
+                                      <CheckCircle className="w-2.5 h-2.5" /> Read
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="mb-3">
+                          <div className="flex items-center gap-2 text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                            <span>{dailyStory.date}</span>
+                            <span>•</span>
+                            <span className="inline-flex items-center gap-1 text-emerald-600">
+                              <Clock className="w-3 h-3" /> {formatStoryDuration(dailyStory.content)}
+                            </span>
+                          </div>
+                          <h2 className="text-xl font-black text-slate-900 mt-0.5">{dailyStory.title}</h2>
+                        </div>
+
+                        {dailyStory.imageUrl && (
+                          <div className="mb-4 rounded-2xl overflow-hidden border border-slate-100 shadow-sm bg-slate-100">
+                            <img
+                              src={dailyStory.imageUrl}
+                              alt={dailyStory.title}
+                              className="w-full max-h-56 object-cover"
+                            />
+                          </div>
+                        )}
+
+                        {/* Story Player & Story-Only Font Zoom Toolbar */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mb-3 rounded-2xl bg-slate-100/90 border border-slate-200">
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => toggleStoryPlayPause(dailyStory.content)}
+                              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black active:scale-95 transition-all shadow-sm ${
+                                storyAudioStatus === 'playing'
+                                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                              }`}
+                            >
+                              {storyAudioStatus === 'playing' ? (
+                                <><Pause className="w-4 h-4" /> Pause</>
+                              ) : storyAudioStatus === 'paused' ? (
+                                <><Play className="w-4 h-4" /> Resume</>
+                              ) : (
+                                <><Volume2 className="w-4 h-4" /> Listen</>
+                              )}
+                            </button>
+                            {storyAudioStatus !== 'idle' && (
+                              <button
+                                onClick={() => stopStoryAudio(true)}
+                                className="p-2 rounded-xl bg-white text-slate-600 hover:text-slate-900 border border-slate-200 active:scale-95 transition-all"
+                                title="Restart"
+                                aria-label="Restart audio"
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Story-Only Font Zoom Controls */}
+                          <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-xl border border-slate-200">
+                            <span className="text-[10px] font-bold text-slate-400 mr-1">Font</span>
+                            <button
+                              onClick={() => updateStoryFontSize(-2)}
+                              disabled={storyFontSize <= 13}
+                              className="px-2 py-1 rounded-lg text-xs font-black text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                              title="Zoom Out Story Font"
+                            >
+                              A-
+                            </button>
+                            <span className="text-[11px] font-black text-slate-600 min-w-[34px] text-center">
+                              {storyFontSize}px
+                            </span>
+                            <button
+                              onClick={() => updateStoryFontSize(2)}
+                              disabled={storyFontSize >= 28}
+                              className="px-2 py-1 rounded-lg text-xs font-black text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                              title="Zoom In Story Font"
+                            >
+                              A+
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Story Content with Word-by-Word Highlighter & Story-Only Font Size */}
+                        <div
+                          className="p-4 rounded-2xl bg-slate-50 border border-slate-100 text-slate-800 font-medium mb-4 select-text"
+                          style={{ fontSize: `${storyFontSize}px`, lineHeight: 2.0 }}
+                        >
+                          {dailyStory.content
+                            .trim()
+                            .split(/\s+/)
+                            .filter(Boolean)
+                            .map((word, wIdx) => {
+                              const isActive = wIdx === storyHighlightIdx;
+                              return (
+                                <React.Fragment key={wIdx}>
+                                  <span
+                                    onClick={() => playStoryFromIndex(dailyStory.content, wIdx)}
+                                    className={`inline cursor-pointer rounded px-0.5 transition-colors duration-75 ${
+                                      isActive
+                                        ? 'bg-amber-300 text-slate-950'
+                                        : 'hover:bg-emerald-100/70'
+                                    }`}
+                                  >
+                                    {word}
+                                  </span>{' '}
+                                </React.Fragment>
+                              );
+                            })}
+                        </div>
+
+                        {dailyStory.hindiSummary && (
+                          <div className="mb-4">
+                            <button
+                              onClick={() => setShowStoryHindi(v => !v)}
+                              className="text-xs font-black text-indigo-600 hover:text-indigo-700 mb-2"
+                            >
+                              {showStoryHindi ? 'Hide Hindi Summary ▲' : 'Show Hindi Summary ▼'}
+                            </button>
+                            {showStoryHindi && (
+                              <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-100 text-xs font-semibold text-indigo-900 leading-relaxed">
+                                {dailyStory.hindiSummary}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {dailyStory.words && dailyStory.words.length > 0 && (
+                          <div className="mb-5">
+                            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Key Words</p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {dailyStory.words.map((w, idx) => (
+                                <button
+                                  key={idx}
+                                  onClick={() => playWord(w.word)}
+                                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-emerald-400 text-left transition-all"
+                                >
+                                  <div>
+                                    <p className="text-xs font-black text-slate-900">{w.word}</p>
+                                    <p className="text-[11px] font-medium text-slate-500">{w.meaning}</p>
+                                  </div>
+                                  <Volume2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {(() => {
+                          const storyKey = dailyStory.id || `${dailyStory.date}_${dailyStory.title}`;
+                          const isRead = storyReadIds.includes(storyKey);
+                          return (
+                            <button
+                              onClick={() => markStoryRead(dailyStory)}
+                              disabled={isRead}
+                              className={`w-full py-3.5 rounded-2xl font-black text-sm transition-all flex items-center justify-center gap-2 ${
+                                isRead
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-slate-900 text-white hover:bg-emerald-600 active:scale-95 shadow-lg'
+                              }`}
+                            >
+                              <CheckCircle className="w-4 h-4" />
+                              {isRead ? 'Completed (+25 XP)' : 'Mark as Read (+25 XP)'}
+                            </button>
+                          );
+                        })()}
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -5253,7 +5512,9 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     </div>
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-black text-white">Remove Ads · Premium</p>
-                      <p className="text-[10px] font-bold text-white/80">₹299/month ya ₹1,788/year</p>
+                      <p className="text-[10px] font-bold text-white/80">
+                        {premiumPrices.monthly ? `${premiumPrices.monthly}/month` : 'Monthly'} · {premiumPrices.yearly ? `${premiumPrices.yearly}/year` : 'Yearly'}
+                      </p>
                     </div>
                     <ChevronLeft className="w-4 h-4 text-white/70 rotate-180 shrink-0" />
                   </button>
@@ -5317,9 +5578,21 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                           initial={{ opacity: 0, x: -20 }}
                           animate={{ opacity: 1, x: 0 }}
                           transition={{ delay: i * 0.1 }}
-                          onClick={() => { if (!isSelf && u.uid) openChatWith({ uid: u.uid, name: u.name || 'Explorer', photoURL: u.photoURL, xp: u.xp, level: u.level }); }}
-                          disabled={isSelf || !u.uid}
-                          className={`w-full flex items-center gap-3 p-3 rounded-2xl border transition-all text-left ${isSelf ? 'bg-indigo-50 border-indigo-200' : 'bg-slate-50 border-slate-100 hover:border-indigo-200 hover:bg-white'} ${!isSelf && u.uid ? 'active:scale-[0.99]' : ''}`}
+                          onClick={() => {
+                            if (u.uid) void openUserProfile({
+                              uid: u.uid,
+                              name: u.name || 'Explorer',
+                              photoURL: u.photoURL,
+                              xp: u.xp || 0,
+                              level: u.level || 1,
+                              streakDays: u.streakDays || 0,
+                              leagueTier: rowTier,
+                              leaguePoints: rowPoints
+                            });
+                          }}
+                          disabled={!u.uid}
+                          aria-label={`View ${u.name || 'user'} profile`}
+                          className={`w-full flex items-center gap-3 p-3 rounded-2xl border transition-all text-left ${isSelf ? 'bg-indigo-50 border-indigo-200' : 'bg-slate-50 border-slate-100 hover:border-indigo-200 hover:bg-white'} ${u.uid ? 'active:scale-[0.99]' : ''}`}
                         >
                           <div className="w-9 h-9 rounded-xl overflow-hidden bg-white border border-slate-200 shrink-0 flex items-center justify-center">
                              {u.photoURL ? (
@@ -5347,7 +5620,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                           </div>
                           {!isSelf && u.uid && (
                             <div className="w-8 h-8 shrink-0 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                              <MessageSquare className="w-4 h-4" />
+                              <User className="w-4 h-4" />
                             </div>
                           )}
                         </motion.button>
@@ -5415,7 +5688,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                   </div>
                 </div>
 
-                {/* Daily Challenges */}
+                {/* Daily Missions */}
                 <div>
                    <h3 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-3 px-2">Daily Missions</h3>
                    <div className="space-y-2">
@@ -5540,6 +5813,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                       { icon: <Bell className="w-5 h-5" />, label: "Daily Notifications", action: () => { setDraftReminderTime(reminderTime); setReminderPopoverOpen(true); }, sub: reminderTime, color: "text-orange-600 bg-orange-50" },
                       { icon: <Sliders className="w-5 h-5" />, label: "Speech & Voice", action: () => setSpeechSettingsOpen(true), sub: "Custom Voices", color: "text-purple-600 bg-purple-50" },
                       { icon: <Share2 className="w-5 h-5" />, label: "Recommend App", action: handleShareApp, sub: "Share with friends", color: "text-blue-600 bg-blue-50" },
+                      { icon: <Instagram className="w-5 h-5" />, label: "Contact Developer", action: () => window.open('https://www.instagram.com/lexiquest.app?cnvx=MXhrYXNsOHM2YTk1Yg==', Capacitor.isNativePlatform() ? '_system' : '_blank'), sub: "Instagram · @lexiquest.app", color: "text-pink-600 bg-pink-50" },
                     ].map((item, idx) => (
                       <button key={idx} onClick={item.action} className="w-full bg-white p-4 flex items-center justify-between rounded-2xl border border-slate-100 hover:border-indigo-100 hover:shadow-md active:scale-[0.98] transition-all">
                         <div className="flex items-center gap-4">
@@ -5673,11 +5947,37 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                 </button>
               </div>
 
+              {!serverUsage?.dictionary.unlimited && (
+                <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-indigo-100 bg-indigo-50 px-3.5 py-2.5">
+                  <p className="text-[11px] font-bold text-indigo-800">
+                    {serverUsage ? `${serverUsage.dictionary.remaining}/${serverUsage.dictionary.limit} free searches left today` : 'Checking today’s free searches…'}
+                  </p>
+                  {serverUsage && serverUsage.dictionary.remaining === 0 && (
+                    <button
+                      onClick={watchDictionaryReward}
+                      disabled={dictRewardLoading}
+                      className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-[10px] font-black text-white disabled:opacity-50"
+                    >
+                      {dictRewardLoading ? 'Loading…' : 'Watch video +10'}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Error State */}
               {dictError && (
                 <div className="bg-red-50 border border-red-200 rounded-2xl p-5 text-center">
                   <AlertCircle className="w-10 h-10 text-red-400 mx-auto mb-2" />
                   <p className="text-red-700 font-medium">{dictError}</p>
+                  {serverUsage && !serverUsage.dictionary.unlimited && serverUsage.dictionary.remaining === 0 && (
+                    <button
+                      onClick={watchDictionaryReward}
+                      disabled={dictRewardLoading}
+                      className="mt-4 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-black text-white disabled:opacity-50"
+                    >
+                      {dictRewardLoading ? 'Loading video…' : 'Watch video, get 10 searches'}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -5962,7 +6262,9 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                   <h3 className="text-sm font-black text-slate-900 leading-tight">Lexi - AI Coach</h3>
                   <div className="flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></span>
-                    <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">Active Now</span>
+                    <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">
+                      {hasUnlimitedAiAccess ? 'Unlimited AI Coach' : `${aiMessagesRemaining}/${FREE_DAILY_AI_MESSAGE_LIMIT} free messages left today`}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -6033,7 +6335,22 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
             </div>
 
             <div className="shrink-0 p-3 sm:p-4 bg-white border-t border-slate-200 z-10 pb-[calc(0.75rem+var(--safe-area-bottom))] lg:pb-4">
-              <div className="max-w-2xl mx-auto">
+              <div className="max-w-2xl mx-auto space-y-2.5">
+                {!hasUnlimitedAiAccess && aiMessagesRemaining === 0 && (
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200">
+                    <div className="min-w-0">
+                      <p className="text-xs font-black text-slate-900">Aaj ka free AI limit khatam ho gaya</p>
+                      <p className="text-[11px] font-semibold text-slate-600">12:00 AM IST par reset hoga — ya abhi Premium lein.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSubscriptionModalOpen(true)}
+                      className="shrink-0 px-3.5 py-2 bg-indigo-600 text-white rounded-xl text-xs font-black hover:bg-indigo-700 transition-all active:scale-95 shadow-sm"
+                    >
+                      Get Premium
+                    </button>
+                  </div>
+                )}
                 <form
                   onSubmit={(e) => { e.preventDefault(); handleAiSendMessage(); }}
                   className="flex items-center gap-1.5 sm:gap-3 bg-slate-50 border border-slate-200 rounded-2xl p-1.5 focus-within:ring-4 focus-within:ring-indigo-500/10 focus-within:border-indigo-500 transition-all"
@@ -6042,7 +6359,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     type="text"
                     value={aiInput}
                     onChange={(e) => setAiInput(e.target.value)}
-                    placeholder="Message your coach..."
+                    placeholder={!hasUnlimitedAiAccess && aiMessagesRemaining === 0 ? 'Free limit reached — Get Premium for unlimited AI' : 'Message your coach...'}
                     className="flex-1 bg-transparent border-none outline-none pl-3 pr-1 py-3 text-sm font-semibold text-slate-900 placeholder-slate-400 min-w-0"
                   />
                   <div className="flex items-center gap-1 shrink-0 px-1">
@@ -6064,7 +6381,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     </button>
                     <button
                       type="submit"
-                      disabled={!aiInput.trim() || isAiLoading}
+                      disabled={!aiInput.trim() || isAiLoading || (!hasUnlimitedAiAccess && aiMessagesRemaining === 0)}
                       className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center hover:bg-indigo-700 disabled:opacity-30 transition-all shadow-lg shadow-indigo-200 active:scale-90 ml-1"
                     >
                       <Send className="w-4 h-4" />
@@ -6080,7 +6397,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
 
         {/* Modals Overlay */}
         {(alertMessage || confirmModalOpen || clearConfirmModalOpen || reminderPopoverOpen || deleteModalOpen) && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[120] flex items-center justify-center p-4 overflow-y-auto">
 
             {/* Reminder Popover */}
             {reminderPopoverOpen && (
@@ -6414,6 +6731,95 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
           )}
         </AnimatePresence>
 
+        {/* Public user profile */}
+        <AnimatePresence>
+          {profileTarget && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setProfileTarget(null)}
+              className="fixed inset-0 z-[95] bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-5"
+            >
+              <motion.div
+                initial={{ y: 20, scale: 0.96 }}
+                animate={{ y: 0, scale: 1 }}
+                exit={{ y: 20, scale: 0.96, opacity: 0 }}
+                onClick={event => event.stopPropagation()}
+                className="w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl"
+              >
+                <div className="flex items-start justify-between">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-14 h-14 rounded-2xl overflow-hidden bg-indigo-50 border border-indigo-100 flex items-center justify-center shrink-0">
+                      {profileTarget.photoURL ? (
+                        <img src={profileTarget.photoURL} alt="" className="w-full h-full object-cover" />
+                      ) : (
+                        <User className="w-6 h-6 text-indigo-300" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-lg font-black text-slate-900 truncate">{profileTarget.name || 'Explorer'}</h3>
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">LexiQuest learner</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setProfileTarget(null)}
+                    aria-label="Close profile"
+                    className="p-2 rounded-xl bg-slate-100 text-slate-500"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 mt-5">
+                  <div className="rounded-2xl bg-indigo-50 p-3">
+                    <p className="text-[9px] font-black uppercase tracking-widest text-indigo-400">Level</p>
+                    <p className="mt-1 text-lg font-black text-indigo-700">{profileTarget.level || 1}</p>
+                  </div>
+                  <div className="rounded-2xl bg-amber-50 p-3">
+                    <p className="text-[9px] font-black uppercase tracking-widest text-amber-500">Total XP</p>
+                    <p className="mt-1 text-lg font-black text-amber-700">{(profileTarget.xp || 0).toLocaleString()}</p>
+                  </div>
+                  <div className="rounded-2xl bg-orange-50 p-3">
+                    <p className="text-[9px] font-black uppercase tracking-widest text-orange-400">Streak</p>
+                    <p className="mt-1 text-lg font-black text-orange-700">{profileTarget.streakDays || 0} days</p>
+                  </div>
+                  <div className="rounded-2xl bg-purple-50 p-3">
+                    <p className="text-[9px] font-black uppercase tracking-widest text-purple-400">League</p>
+                    <div className="mt-1 flex items-center gap-1">
+                      <TierBadge tier={clampTier(profileTarget.leagueTier || 0)} size={18} />
+                      <p className="text-sm font-black text-purple-700 truncate">{LEAGUE_TIERS[clampTier(profileTarget.leagueTier || 0)].name}</p>
+                    </div>
+                    <p className="text-[9px] font-bold text-purple-500">{clampLeaguePoints(profileTarget.leaguePoints || 0)}/{LEAGUE_DAYS_PER_TIER} days</p>
+                  </div>
+                </div>
+
+                {profileTarget.uid !== user?.uid && (
+                  <div className="grid grid-cols-2 gap-2 mt-5">
+                    <button
+                      onClick={toggleProfileFollow}
+                      disabled={profileLoading || followLoading}
+                      className={`py-3 rounded-xl text-sm font-black transition-colors disabled:opacity-60 ${profileFollowing ? 'bg-slate-100 text-slate-700' : 'bg-indigo-600 text-white'}`}
+                    >
+                      {profileLoading ? 'Loading…' : followLoading ? 'Saving…' : profileFollowing ? 'Following' : 'Follow'}
+                    </button>
+                    <button
+                      onClick={() => {
+                        const target = profileTarget;
+                        setProfileTarget(null);
+                        openChatWith(target);
+                      }}
+                      className="py-3 rounded-xl bg-slate-900 text-white text-sm font-black flex items-center justify-center gap-2"
+                    >
+                      <MessageSquare className="w-4 h-4" /> Message
+                    </button>
+                  </div>
+                )}
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* 1-to-1 chat */}
         <AnimatePresence>
           {chatTarget && (
@@ -6534,7 +6940,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                   {[
                     'Zero ads — bilkul distraction free',
                     'Saare learning features free rehte hain',
-                    'Daily 100 naye words + AI coach included'
+                    'Daily 100 naye words + unlimited AI Coach'
                   ].map(line => (
                     <div key={line} className="flex items-center gap-2.5">
                       <CheckCircle className="w-4 h-4 text-emerald-500 shrink-0" />
@@ -6554,7 +6960,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                       <p className="text-[10px] font-bold text-slate-500">Cancel anytime</p>
                     </div>
                     <p className="text-sm font-black text-slate-900">
-                      {purchaseLoading === 'monthly' ? '…' : (premiumPrices.monthly || '₹299/mo')}
+                      {purchaseLoading === 'monthly' ? '…' : premiumPrices.monthly ? `${premiumPrices.monthly}/month` : (premiumPricesLoading ? 'Loading price…' : 'Unavailable')}
                     </p>
                   </button>
 
@@ -6563,13 +6969,13 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     disabled={!!purchaseLoading}
                     className="w-full p-4 rounded-2xl border-2 border-indigo-500 bg-indigo-50/60 flex items-center justify-between hover:bg-indigo-50 transition-all disabled:opacity-60 relative"
                   >
-                    <span className="absolute -top-2.5 left-4 bg-amber-400 text-slate-900 text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-widest">Best value · save 50%</span>
+                    <span className="absolute -top-2.5 left-4 bg-amber-400 text-slate-900 text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-widest">Best value</span>
                     <div className="text-left">
                       <p className="text-sm font-black text-slate-900">Yearly</p>
-                      <p className="text-[10px] font-bold text-slate-500">₹149/month billed annually</p>
+                      <p className="text-[10px] font-bold text-slate-500">Billed annually</p>
                     </div>
                     <p className="text-sm font-black text-indigo-700">
-                      {purchaseLoading === 'yearly' ? '…' : (premiumPrices.yearly || '₹1,788/yr')}
+                      {purchaseLoading === 'yearly' ? '…' : premiumPrices.yearly ? `${premiumPrices.yearly}/year` : (premiumPricesLoading ? 'Loading price…' : 'Unavailable')}
                     </p>
                   </button>
                 </div>
@@ -6622,12 +7028,9 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
         </AnimatePresence>
 
 
-        {/* Daily 5 Floating Button */}
-        {/* Removed FAB here - moved to header */}
 
-        {/* Daily 5 Modal */}
         <AnimatePresence>
-          {dailyWordsModalOpen && (
+          {dailyWordsModalOpen && dailyWords.length > 0 && (
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -6639,7 +7042,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                 initial={{ scale: 0.9, y: 20 }}
                 animate={{ scale: 1, y: 0 }}
                 exit={{ scale: 0.9, opacity: 0 }}
-                onClick={(e) => e.stopPropagation()}
+                onClick={e => e.stopPropagation()}
                 className="w-full max-w-sm max-h-[88dvh] overflow-y-auto rounded-[2rem] sm:rounded-[2.5rem]"
               >
                 <div className="mb-4 flex items-center justify-between">
@@ -6671,8 +7074,8 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     drag="x"
                     dragConstraints={{ left: 0, right: 0 }}
                     onDragEnd={(_, info) => {
-                      if (info.offset.x < -60 && currentDailyIndex < dailyWords.length - 1) setCurrentDailyIndex(p => p + 1);
-                      else if (info.offset.x > 60 && currentDailyIndex > 0) setCurrentDailyIndex(p => p - 1);
+                      if (info.offset.x < -60 && currentDailyIndex < dailyWords.length - 1) setCurrentDailyIndex(i => i + 1);
+                      else if (info.offset.x > 60 && currentDailyIndex > 0) setCurrentDailyIndex(i => i - 1);
                     }}
                     initial={{ opacity: 0, scale: 0.95, x: 20 }}
                     animate={{ opacity: 1, scale: 1, x: 0 }}
@@ -6683,18 +7086,14 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                     <div className="absolute -right-8 -top-8 w-32 h-32 bg-indigo-50 rounded-full flex items-center justify-center opacity-50 pointer-events-none">
                       <BookOpen className="w-16 h-16 text-indigo-100" />
                     </div>
-
                     <div className="absolute top-4 right-4 flex items-center gap-1 px-2 py-1 bg-orange-50 border border-orange-100 rounded-full z-10">
                       <Flame className="w-3 h-3 text-orange-500" />
                       <span className="text-[9px] font-black text-orange-600 uppercase tracking-widest">{streak} day streak</span>
                     </div>
-
                     <div className="mb-4 z-10">
                       <p className="text-[9px] font-black text-indigo-500 uppercase tracking-[0.2em] mb-1">Daily Word {currentDailyIndex + 1}</p>
                       <div className="flex items-center gap-3">
-                        <h4 className="text-3xl font-black text-slate-900 capitalize tracking-tight">
-                          {dailyWords[currentDailyIndex].word}
-                        </h4>
+                        <h4 className="text-3xl font-black text-slate-900 capitalize tracking-tight">{dailyWords[currentDailyIndex].word}</h4>
                         <button
                           onClick={() => playWord(dailyWords[currentDailyIndex].word)}
                           className="w-9 h-9 rounded-full bg-indigo-50 text-indigo-600 hover:bg-indigo-600 hover:text-white transition-all flex items-center justify-center"
@@ -6703,20 +7102,14 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                           <Volume2 className="w-4 h-4" />
                         </button>
                       </div>
-                      <p className="text-slate-600 font-medium leading-relaxed mt-1">
-                        {dailyWords[currentDailyIndex].meaning}
-                      </p>
+                      <p className="text-slate-600 font-medium leading-relaxed mt-1">{dailyWords[currentDailyIndex].meaning}</p>
                     </div>
-
                     <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 mb-5 z-10">
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 flex items-center gap-1">
                         <FileText className="w-3 h-3" /> Example
                       </p>
-                      <p className="text-slate-700 font-medium italic text-sm">
-                        "{dailyWords[currentDailyIndex].example}"
-                      </p>
+                      <p className="text-slate-700 font-medium italic text-sm">"{dailyWords[currentDailyIndex].example}"</p>
                     </div>
-
                     <div className="mt-auto space-y-3 z-10">
                       {dailyWordsLearned >= dailyWords.length && (
                         <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="flex items-center justify-center gap-2 py-2.5 bg-emerald-50 text-emerald-700 rounded-xl border border-emerald-100">
@@ -6724,20 +7117,18 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                           <span className="text-xs font-black uppercase tracking-widest">Daily Challenge Complete!</span>
                         </motion.div>
                       )}
-
                       <button
                         onClick={() => {
-                          if (dailyWordsLearned < dailyWords.length) {
-                            const newLearned = dailyWordsLearned + 1;
-                            setDailyWordsLearned(newLearned);
-                            localStorage.setItem('dailyWordsLearned', newLearned.toString());
-                            addXp(20);
-                            if (newLearned === dailyWords.length) {
-                              addXp(100);
-                              setAlertMessage("🏆 Daily Challenge Complete! +100 XP Bonus!");
-                            } else {
-                              setTimeout(() => setCurrentDailyIndex(prev => Math.min(dailyWords.length - 1, prev + 1)), 250);
-                            }
+                          if (dailyWordsLearned >= dailyWords.length) return;
+                          const newLearned = dailyWordsLearned + 1;
+                          setDailyWordsLearned(newLearned);
+                          localStorage.setItem('dailyWordsLearned', newLearned.toString());
+                          addXp(20);
+                          if (newLearned === dailyWords.length) {
+                            addXp(100);
+                            setAlertMessage("🏆 Daily Challenge Complete! +100 XP Bonus!");
+                          } else {
+                            setTimeout(() => setCurrentDailyIndex(i => Math.min(dailyWords.length - 1, i + 1)), 250);
                           }
                         }}
                         disabled={dailyWordsLearned >= dailyWords.length || currentDailyIndex < dailyWordsLearned}
@@ -6745,21 +7136,12 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                       >
                         <CheckCircle className="w-5 h-5" /> {currentDailyIndex < dailyWordsLearned ? 'Already Mastered' : 'Master This Word'}
                       </button>
-
                       <div className="flex items-center justify-between px-2">
-                        <button
-                          onClick={() => setCurrentDailyIndex(prev => Math.max(0, prev - 1))}
-                          disabled={currentDailyIndex === 0}
-                          className="p-2 text-slate-400 hover:text-indigo-600 disabled:opacity-30"
-                        >
+                        <button onClick={() => setCurrentDailyIndex(i => Math.max(0, i - 1))} disabled={currentDailyIndex === 0} className="p-2 text-slate-400 hover:text-indigo-600 disabled:opacity-30">
                           <ChevronLeft className="w-6 h-6" />
                         </button>
                         <span className="text-xs font-black text-slate-400 uppercase tracking-widest">{currentDailyIndex + 1} / {dailyWords.length}</span>
-                        <button
-                          onClick={() => setCurrentDailyIndex(prev => Math.min(dailyWords.length - 1, prev + 1))}
-                          disabled={currentDailyIndex === dailyWords.length - 1}
-                          className="p-2 text-slate-400 hover:text-indigo-600 disabled:opacity-30"
-                        >
+                        <button onClick={() => setCurrentDailyIndex(i => Math.min(dailyWords.length - 1, i + 1))} disabled={currentDailyIndex === dailyWords.length - 1} className="p-2 text-slate-400 hover:text-indigo-600 disabled:opacity-30">
                           <ChevronLeft className="w-6 h-6 rotate-180" />
                         </button>
                       </div>
@@ -6774,18 +7156,101 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
         {adminAddModalOpen && (
           <div className="fixed inset-0 bg-black/60 z-[100] flex items-center justify-center p-6 backdrop-blur-sm">
             <div className="bg-white rounded-[2rem] w-full max-w-md p-5 sm:p-8 max-h-[90dvh] overflow-y-auto shadow-2xl animate-in fade-in zoom-in duration-300">
-              <div className="flex justify-between items-center mb-6">
+              <div className="flex justify-between items-center mb-4">
                 <div>
-                  <h3 className="text-xl font-black text-slate-900">{isBulkMode ? 'Bulk Upload Words' : 'Add Global Word'}</h3>
-                  <button 
-                    onClick={() => setIsBulkMode(!isBulkMode)}
-                    className="text-xs font-bold text-indigo-600 hover:text-indigo-700 mt-1 uppercase"
-                  >
-                    Switch to {isBulkMode ? 'Single Mode' : 'Bulk Mode'}
-                  </button>
+                  <h3 className="text-xl font-black text-slate-900">
+                    {adminModalTab === 'story' ? 'Daily Story (Admin)' : isBulkMode ? 'Bulk Upload Words' : 'Add Global Word'}
+                  </h3>
+                  <div className="flex items-center gap-3 mt-1.5">
+                    <button
+                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(false); }}
+                      className={`text-xs font-bold uppercase ${adminModalTab === 'word' && !isBulkMode ? 'text-indigo-600 underline' : 'text-slate-400'}`}
+                    >
+                      Single Word
+                    </button>
+                    <button
+                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(true); }}
+                      className={`text-xs font-bold uppercase ${adminModalTab === 'word' && isBulkMode ? 'text-indigo-600 underline' : 'text-slate-400'}`}
+                    >
+                      Bulk Words
+                    </button>
+                    <button
+                      onClick={() => setAdminModalTab('story')}
+                      className={`text-xs font-bold uppercase ${adminModalTab === 'story' ? 'text-emerald-600 underline' : 'text-slate-400'}`}
+                    >
+                      Daily Story
+                    </button>
+                  </div>
                 </div>
                 <button onClick={() => setAdminAddModalOpen(false)} className="p-2 hover:bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
               </div>
+              {adminModalTab === 'story' ? (
+                <div className="space-y-3">
+                  <input
+                    type="text"
+                    placeholder="Story Title"
+                    className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-sm font-semibold"
+                    value={adminStoryForm.title}
+                    onChange={e => setAdminStoryForm({ ...adminStoryForm, title: e.target.value })}
+                  />
+                  <div className="space-y-2">
+                    <div className="flex gap-2">
+                      <input
+                        type="url"
+                        placeholder="Image URL (optional, https://...)"
+                        className="flex-1 p-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-xs"
+                        value={adminStoryForm.imageUrl.startsWith('data:image/') ? '' : adminStoryForm.imageUrl}
+                        onChange={e => setAdminStoryForm({ ...adminStoryForm, imageUrl: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleStoryImagePick}
+                        className="shrink-0 px-3 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-black hover:bg-emerald-100"
+                      >
+                        Pick Image
+                      </button>
+                    </div>
+                    {adminStoryForm.imageUrl && (
+                      <div className="relative rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
+                        <img src={adminStoryForm.imageUrl} alt="Story preview" className="w-full max-h-36 object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setAdminStoryForm(prev => ({ ...prev, imageUrl: '' }))}
+                          className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 text-white flex items-center justify-center"
+                          title="Remove image"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <textarea
+                    placeholder="Write short English story..."
+                    className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 h-32 text-sm"
+                    value={adminStoryForm.content}
+                    onChange={e => setAdminStoryForm({ ...adminStoryForm, content: e.target.value })}
+                  />
+                  <textarea
+                    placeholder="Hindi / Hinglish summary (optional)"
+                    className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 h-20 text-sm"
+                    value={adminStoryForm.hindiSummary}
+                    onChange={e => setAdminStoryForm({ ...adminStoryForm, hindiSummary: e.target.value })}
+                  />
+                  <textarea
+                    placeholder={"Key words (optional, 1 per line):\nword: hindi meaning"}
+                    className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 h-20 font-mono text-xs"
+                    value={adminStoryForm.wordsText}
+                    onChange={e => setAdminStoryForm({ ...adminStoryForm, wordsText: e.target.value })}
+                  />
+                  <button
+                    onClick={handleAdminSaveStory}
+                    disabled={isAiLoading}
+                    className="w-full py-3.5 bg-emerald-600 text-white rounded-xl font-black uppercase tracking-widest hover:bg-emerald-700 disabled:opacity-50 shadow-lg flex items-center justify-center gap-2"
+                  >
+                    {isAiLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <><BookOpen className="w-5 h-5" /> Add Story to Serial</>}
+                  </button>
+                </div>
+              ) : (
               <div className="space-y-4">
                 {isBulkMode ? (
                   <>
@@ -6848,6 +7313,7 @@ If sentence is complex, creative, and correct -> damage: 50. Do not output anyth
                   )}
                 </button>
               </div>
+              )}
             </div>
           </div>
         )}

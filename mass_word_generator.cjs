@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-const API_KEY = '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';
+const API_KEY = process.env.GROQ_API_KEY;
 const filePath = path.join(__dirname, 'src', 'lib', 'learnWords.ts');
 
 async function getGroqWords(count, category, existingWords) {
@@ -58,6 +58,7 @@ Return ONLY the JSON array.`;
 }
 
 async function main() {
+    if (!API_KEY) throw new Error('GROQ_API_KEY must be supplied through the environment.');
     let content = fs.readFileSync(filePath, 'utf8');
     const existingWords = new Set();
     const regex = /word:\s*["']([^"']+)["']/g;

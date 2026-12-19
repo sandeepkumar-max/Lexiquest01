@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-const GROQ_API_KEY = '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';
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const FILE_PATH = path.join(__dirname, 'src', 'lib', 'learnWords.ts');
 
 function getExistingWords(content) {
@@ -34,6 +34,7 @@ function extractJSON(text) {
 }
 
 function groqRequest(messages, maxTokens = 8000) {
+  if (!GROQ_API_KEY) return Promise.reject(new Error('GROQ_API_KEY must be supplied through the environment.'));
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
       model: 'llama-3.3-70b-versatile',

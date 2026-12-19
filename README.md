@@ -15,6 +15,6 @@ View your app in AI Studio: https://ai.studio/apps/47c75fe1-79ea-4dfa-958c-348d7
 
 1. Install dependencies:
    `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+2. Configure the public `VITE_LEXI_API_BASE_URL` in `.env.local`. Provider AI keys belong only in Firebase Functions secrets, never in the app.
 3. Run the app:
    `npm run dev`
