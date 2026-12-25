@@ -9,3 +9,9 @@ coverage/
 
 # vocabulary generation intermediates
 .vocab-work/
+
+# Local signing & service credentials (never commit)
+android/key.properties
+*.jks
+*.keystore
+*serviceAccount*.json

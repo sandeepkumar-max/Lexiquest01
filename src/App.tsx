@@ -15,19 +15,22 @@ import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { AdMob, BannerAdPosition } from '@capacitor-community/admob';
 import { App as CapApp } from '@capacitor/app';
 import { Dialog } from '@capacitor/dialog';
-import { Book, BookOpen, Search, Settings, Plus, Trash2, CheckCircle, AlertCircle, FileText, GraduationCap, PenTool, Pencil, Lock, Unlock, Volume2, X, Sliders, Bell, Flame, Save, Download, Upload, Share2, Clock, ChevronLeft, Star, LogIn, UserPlus, Target, Sparkles, Send, Bot, MessageSquare, RefreshCw, Info, Languages, Mic, Moon, Sun, BarChart3, Trophy, Phone, Bookmark, PhoneOff, User, Sword, Zap, Instagram, Play, Pause, RotateCcw } from 'lucide-react';
+import { Book, BookOpen, Search, Settings, Plus, Trash2, CheckCircle, AlertCircle, FileText, GraduationCap, PenTool, Pencil, Lock, Unlock, Volume2, X, Sliders, Bell, Flame, Save, Download, Upload, Share2, Clock, ChevronLeft, Star, LogIn, UserPlus, Target, Sparkles, Send, Bot, MessageSquare, RefreshCw, Info, Languages, Mic, Moon, Sun, BarChart3, Trophy, Phone, Bookmark, PhoneOff, User, Sword, Zap, Instagram, Play, Pause, RotateCcw, Lightbulb } from 'lucide-react';
 import { COMMON_WORDS } from './lib/dictionary';
 import { LEARN_WORDS } from './lib/learnWords';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { FirebaseFirestore } from '@capacitor-firebase/firestore';
 import Auth from './components/Auth';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
+import { DictionarySkeleton, LeaderboardSkeleton } from './components/Skeletons';
 import { Purchases, LOG_LEVEL, PACKAGE_TYPE } from '@revenuecat/purchases-capacitor';
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { Network } from '@capacitor/network';
 import { GRAMMAR_RULES } from './lib/grammarRules';
 import { getServerUsage, requestLexiApi, type ServerUsage } from './lib/serverApi';
+import { useDebouncedValue } from './lib/useDebouncedValue';
+import { compressDataUrlToWebP } from './lib/imageUtils';
 
 type Tab = 'learn' | 'test' | 'grammar' | 'dictionary' | 'ai-coach' | 'profile';
 
@@ -428,12 +431,13 @@ function App() {
           height: 250
         });
         if (image.dataUrl) {
-          setProfileImage(image.dataUrl);
-          localStorage.setItem('profileImage', image.dataUrl);
+          const webpUrl = await compressDataUrlToWebP(image.dataUrl, 250, 250, 0.8);
+          setProfileImage(webpUrl);
+          localStorage.setItem('profileImage', webpUrl);
           if (user) {
             FirebaseFirestore.setDocument({
               reference: 'users/' + user.uid,
-              data: { photoURL: image.dataUrl },
+              data: { photoURL: webpUrl },
               merge: true
             }).catch(e => console.error("Failed to sync profile image:", e));
           }
@@ -734,6 +738,7 @@ function App() {
     imageUrl: '',
     wordsText: '',
   });
+  const [editingStoryId, setEditingStoryId] = useState<string | null>(null);
   const [adminModalTab, setAdminModalTab] = useState<'word' | 'story'>('word');
 
   const sortStoriesSerial = (list: StoryItem[]) => {
@@ -745,23 +750,37 @@ function App() {
     });
   };
 
-  const prefetchStories = useCallback(async () => {
+  const [storyNextCursor, setStoryNextCursor] = useState<number | null>(null);
+  const [storyHasMore, setStoryHasMore] = useState(false);
+  const [storyLoadingMore, setStoryLoadingMore] = useState(false);
+
+  const prefetchStories = useCallback(async (cursorOverride = 0) => {
+    const isLoadMore = cursorOverride > 0;
+    if (isLoadMore) setStoryLoadingMore(true);
     try {
       let list: StoryItem[] = [];
+      let nextCursor: number | null = null;
+      let hasMore = false;
       try {
-        const res = await requestLexiApi<{ stories: StoryItem[] }>('dailyStory', { action: 'list' });
+        const res = await requestLexiApi<{ stories: StoryItem[]; nextCursor?: number | null; hasMore?: boolean }>('dailyStory', {
+          action: 'list',
+          limit: 20,
+          cursor: cursorOverride,
+        });
         if (Array.isArray(res?.stories) && res.stories.length > 0) {
           list = res.stories;
+          nextCursor = typeof res.nextCursor === 'number' ? res.nextCursor : null;
+          hasMore = Boolean(res.hasMore);
         }
       } catch (e) {
         console.warn('dailyStory list API fallback:', e);
       }
 
-      if (list.length === 0) {
+      if (list.length === 0 && !isLoadMore) {
         try {
           const { snapshots } = await FirebaseFirestore.getCollection({
             reference: 'daily_stories',
-            queryConstraints: [{ type: 'limit', limit: 100 }],
+            queryConstraints: [{ type: 'limit', limit: 20 }],
           });
           if (snapshots && snapshots.length > 0) {
             list = snapshots
@@ -788,12 +807,28 @@ function App() {
       }
 
       if (list.length > 0) {
-        const sorted = sortStoriesSerial(list);
-        setStories(sorted);
-        localStorage.setItem('cached_stories_v1', JSON.stringify(sorted));
+        setStories((prev) => {
+          const combined = isLoadMore ? [...prev, ...list] : list;
+          const seen = new Set<string>();
+          const deduped = combined.filter((s) => {
+            const key = s.id || `${s.date}_${s.title}`;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          const sorted = sortStoriesSerial(deduped);
+          localStorage.setItem('cached_stories_v1', JSON.stringify(sorted.slice(0, 20)));
+          return sorted;
+        });
+        setStoryNextCursor(nextCursor);
+        setStoryHasMore(hasMore);
+      } else if (isLoadMore) {
+        setStoryHasMore(false);
       }
     } catch (e) {
       console.warn('Story prefetch failed:', e);
+    } finally {
+      if (isLoadMore) setStoryLoadingMore(false);
     }
   }, []);
 
@@ -827,7 +862,8 @@ function App() {
           height: 400
         });
         if (image?.dataUrl) {
-          setAdminStoryForm(prev => ({ ...prev, imageUrl: image.dataUrl }));
+          const webpUrl = await compressDataUrlToWebP(image.dataUrl, 600, 400, 0.78);
+          setAdminStoryForm(prev => ({ ...prev, imageUrl: webpUrl }));
         }
       } catch (e) {
         console.error('Story image pick failed:', e);
@@ -835,6 +871,22 @@ function App() {
     } else {
       setAlertMessage('Gallery image pick is available on Android/iOS. On web, paste an image URL.', 'info');
     }
+  };
+
+  const startAdminEditStory = (story: StoryItem) => {
+    const wordsText = Array.isArray(story.words)
+      ? story.words.map(w => `${w.word}: ${w.meaning}`).join('\n')
+      : '';
+    setEditingStoryId(story.id);
+    setAdminStoryForm({
+      title: story.title || '',
+      content: story.content || '',
+      hindiSummary: story.hindiSummary || '',
+      imageUrl: story.imageUrl || '',
+      wordsText,
+    });
+    setAdminModalTab('story');
+    setAdminAddModalOpen(true);
   };
 
   const handleAdminSaveStory = async () => {
@@ -848,12 +900,13 @@ function App() {
       .filter(parts => parts[0] && parts[1])
       .map(([word, meaning]) => ({ word, meaning }));
 
+    const isEditing = Boolean(editingStoryId);
     setIsAiLoading(true);
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     try {
       const res = await requestLexiApi<{ story: StoryItem }>('dailyStory', {
-        action: 'save',
-        date: today,
+        action: isEditing ? 'update' : 'save',
+        ...(isEditing ? { id: editingStoryId } : { date: today }),
         title: adminStoryForm.title.trim(),
         content: adminStoryForm.content.trim(),
         hindiSummary: adminStoryForm.hindiSummary.trim(),
@@ -867,10 +920,14 @@ function App() {
           localStorage.setItem('cached_stories_v1', JSON.stringify(updated));
           return updated;
         });
+        if (dailyStory && dailyStory.id === res.story.id) {
+          setDailyStory(res.story);
+        }
       }
+      setEditingStoryId(null);
       setAdminStoryForm({ title: '', content: '', hindiSummary: '', imageUrl: '', wordsText: '' });
       setAdminAddModalOpen(false);
-      setAlertMessage('Story published to Serial list!', 'success');
+      setAlertMessage(isEditing ? 'Story updated successfully!' : 'Story published to Serial list!', 'success');
     } catch (e: any) {
       setAlertMessage(e?.message || 'Failed to save Daily Story.', 'error');
     } finally {
@@ -890,6 +947,8 @@ function App() {
   // Saved Words State
   const [savedWords, setSavedWords] = useState<{ word: string, meaning: string, example: string, savedAt: number }[]>([]);
   const [savedSearchQuery, setSavedSearchQuery] = useState('');
+  const debouncedSavedSearch = useDebouncedValue(savedSearchQuery, 300);
+  const [savedWordsLimit, setSavedWordsLimit] = useState(20);
 
   // AdMob State
   const [adInitialized, setAdInitialized] = useState(false);
@@ -898,8 +957,7 @@ function App() {
   const [isAdmin, setIsAdmin] = useState(() => {
     try {
       const localEmail = localStorage.getItem('userEmail');
-      if (localEmail === MASTER_ADMIN_EMAIL) return true;
-      return localStorage.getItem('isAdmin') === 'true';
+      return localEmail === MASTER_ADMIN_EMAIL;
     } catch (e) { return false; }
   });
   const [subscriptionModalOpen, setSubscriptionModalOpen] = useState(false);
@@ -956,10 +1014,14 @@ function App() {
   const [userAnswers, setUserAnswers] = useState<string[]>([]);
   const [mcqOptions, setMcqOptions] = useState<string[][]>([]);
   const [typedAnswer, setTypedAnswer] = useState('');
+  const [selectedOption, setSelectedOption] = useState<string | null>(null);
+  const [showListenHint, setShowListenHint] = useState(false);
   const [feedbackState, setFeedbackState] = useState<'none' | 'correct' | 'incorrect' | 'timeout'>('none');
   const [timeLeft, setTimeLeft] = useState(15);
   const timeLeftRef = useRef(15);
   const timerRef = useRef<any>(null);
+  const answerLockRef = useRef(false);
+  const advanceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Sound effects
   const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem('soundEnabled') !== 'false');
@@ -1046,6 +1108,7 @@ function App() {
   const [learnPage, setLearnPage] = useState(0);
   const wordsPerPage = 30;
   const [learnSearchQuery, setLearnSearchQuery] = useState('');
+  const debouncedLearnSearch = useDebouncedValue(learnSearchQuery, 300);
   const [aiWords, setAiWords] = useState<{ word: string, meaning: string, example: string, category: string }[]>(() => safeParseJSON('cached_ai_words', []));
   const [isOffline, setIsOffline] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState('All');
@@ -1075,15 +1138,16 @@ function App() {
       combined = combined.filter(w => (w as any).category === selectedCategory);
     }
 
-    if (learnSearchQuery.trim()) {
+    if (debouncedLearnSearch.trim()) {
+      const q = debouncedLearnSearch.toLowerCase();
       combined = combined.filter(w =>
-        (w.word || '').toLowerCase().includes((learnSearchQuery || '').toLowerCase()) ||
-        (w.meaning && w.meaning.toLowerCase().includes((learnSearchQuery || '').toLowerCase()))
+        (w.word || '').toLowerCase().includes(q) ||
+        (w.meaning && w.meaning.toLowerCase().includes(q))
       );
     }
 
     return combined;
-  }, [customWords, sharedWords, aiWords, learnSearchQuery, selectedCategory, srsData]);
+  }, [customWords, sharedWords, aiWords, debouncedLearnSearch, selectedCategory, srsData]);
 
   const completeWordPool = useMemo(() => {
     let combined = [...LEARN_WORDS, ...customWords, ...sharedWords, ...aiWords];
@@ -1299,7 +1363,10 @@ function App() {
       // Fetch Saved Words
       const fetchSavedWords = async () => {
         try {
-          const { snapshots } = await FirebaseFirestore.getCollection({ reference: `users/${user.uid}/saved_words` });
+          const { snapshots } = await FirebaseFirestore.getCollection({
+            reference: `users/${user.uid}/saved_words`,
+            queryConstraints: [{ type: 'limit', limit: 100 }]
+          });
           if (snapshots) {
             setSavedWords(snapshots.map(s => s.data as any));
           }
@@ -1803,8 +1870,11 @@ function App() {
         }
       } catch (queryErr) {
         console.error('Leaderboard query failed, trying fallback:', queryErr);
-        // Fallback: Fetch all users and sort locally in case of index/plugin issues
-        const { snapshots } = await FirebaseFirestore.getCollection({ reference: 'users' });
+        // Fallback: Fetch capped users and sort locally in case of index/plugin issues
+        const { snapshots } = await FirebaseFirestore.getCollection({
+          reference: 'users',
+          queryConstraints: [{ type: 'limit', limit: 50 }]
+        });
         if (snapshots) {
           board = snapshots
             .map(s => ({ ...(s.data as any), uid: s.id }))
@@ -2734,10 +2804,17 @@ function App() {
     });
     setMcqOptions(options);
 
+    if (advanceTimeoutRef.current) {
+      clearTimeout(advanceTimeoutRef.current);
+      advanceTimeoutRef.current = null;
+    }
+    answerLockRef.current = false;
     setUserAnswers([]);
     setCurrentTestWordIndex(0);
     setTestState('testing');
     setTypedAnswer('');
+    setSelectedOption(null);
+    setShowListenHint(false);
     setFeedbackState('none');
     if (mode === 'listen-mcq' || mode === 'listen-type') {
       playWord(selected[0]);
@@ -2772,8 +2849,10 @@ function App() {
   };
 
   const handleTimeout = () => {
-    if (feedbackStateRef.current !== 'none') return;
+    if (answerLockRef.current || feedbackStateRef.current !== 'none') return;
     if (!testWords || !testWords[currentTestWordIndex]) return; // Safeguard against crash
+    answerLockRef.current = true;
+    setSelectedOption(null);
 
     if (soundEnabled) wrongSound.play().catch(() => {});
     setFeedbackState('timeout');
@@ -2915,8 +2994,11 @@ function App() {
   };
 
   const handleAnswerSubmit = (answer: string) => {
-    if (timerRef.current) clearInterval(timerRef.current);
+    if (answerLockRef.current || feedbackStateRef.current !== 'none') return;
     if (!testWords || !testWords[currentTestWordIndex]) return; // Safeguard against crash
+    answerLockRef.current = true;
+    setSelectedOption(answer);
+    if (timerRef.current) clearInterval(timerRef.current);
 
     const newAnswers = [...userAnswers, (answer || '').toLowerCase()];
     setUserAnswers(newAnswers);
@@ -2947,19 +3029,24 @@ function App() {
       return newData;
     });
 
+    if (advanceTimeoutRef.current) {
+      clearTimeout(advanceTimeoutRef.current);
+      advanceTimeoutRef.current = null;
+    }
+
     if (isCorrect) {
       if (soundEnabled) correctSound.play().catch(() => {});
       setFeedbackState('correct');
       addXp(10); // Reward for correct answer
       updateMission('correct-10', 1);
-      setTimeout(() => {
+      advanceTimeoutRef.current = setTimeout(() => {
         handleNextQuestion(currentTestWordIndex);
       }, 1000);
     } else {
       if (soundEnabled) wrongSound.play().catch(() => {});
       setFeedbackState('incorrect');
       // Auto-advance after showing incorrect feedback for 2 seconds
-      setTimeout(() => {
+      advanceTimeoutRef.current = setTimeout(() => {
         handleNextQuestion(currentTestWordIndex);
       }, 2000);
     }
@@ -3062,8 +3149,15 @@ function App() {
   };
 
   const handleNextQuestion = (index: number) => {
+    if (advanceTimeoutRef.current) {
+      clearTimeout(advanceTimeoutRef.current);
+      advanceTimeoutRef.current = null;
+    }
+    answerLockRef.current = false;
     setFeedbackState('none');
     setTypedAnswer('');
+    setSelectedOption(null);
+    setShowListenHint(false);
 
     if (index + 1 < testWords.length) {
       setCurrentTestWordIndex(index + 1);
@@ -3077,9 +3171,14 @@ function App() {
     }
   };
 
+  const dictAbortRef = useRef<AbortController | null>(null);
+
   const searchDictionary = async (queryOverride?: string) => {
     const query = (queryOverride ?? dictQuery).trim().toLowerCase();
     if (!query) return;
+    if (dictAbortRef.current) dictAbortRef.current.abort();
+    const controller = new AbortController();
+    dictAbortRef.current = controller;
     setDictLoading(true);
     setDictError('');
     setDictResult(null);
@@ -3088,10 +3187,15 @@ function App() {
     try {
       // The client never calls the dictionary provider directly. The server caches
       // results and atomically enforces the free-search allowance.
-      const { entry } = await requestLexiApi<{ entry: DictEntry }>('dictionary', { word: query });
+      const { entry } = await requestLexiApi<{ entry: DictEntry }>(
+        'dictionary',
+        { word: query },
+        { signal: controller.signal }
+      );
       setDictResult(entry);
       updateMission('dict-3', 1);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       if (err.code === 'DICTIONARY_LIMIT_REACHED') {
         setDictError('Your 10 free dictionary searches are complete. Watch a rewarded video to get 10 more.');
         return;
@@ -3324,18 +3428,26 @@ function App() {
       return;
     }
     const isSaved = savedWords.some(sw => sw.word === w.word);
+    const previousSaved = savedWords;
+    // Optimistic UI update
+    if (isSaved) {
+      setSavedWords(prev => prev.filter(sw => sw.word !== w.word));
+    } else {
+      const data = { ...w, savedAt: Date.now() };
+      setSavedWords(prev => [...prev, data]);
+    }
     try {
       if (isSaved) {
         await FirebaseFirestore.deleteDocument({ reference: `users/${user.uid}/saved_words/${w.word}` });
-        setSavedWords(prev => prev.filter(sw => sw.word !== w.word));
       } else {
         const data = { ...w, savedAt: Date.now() };
         await FirebaseFirestore.setDocument({ reference: `users/${user.uid}/saved_words/${w.word}`, data });
-        setSavedWords(prev => [...prev, data]);
       }
     } catch (e: any) {
       console.error("Toggle Save Error:", e);
+      setSavedWords(previousSaved);
       setErrorLog(prev => [...prev, `Save Error: ${e.message}`]);
+      setAlertMessage('Could not update saved word. Please check your connection.', 'error');
     }
   };
 
@@ -3513,20 +3625,22 @@ function App() {
   const toggleProfileFollow = async () => {
     if (!user || !profileTarget || followLoading || profileTarget.uid === user.uid) return;
     setFollowLoading(true);
+    const wasFollowing = profileFollowing;
+    // Optimistic UI update
+    setProfileFollowing(!wasFollowing);
     const reference = `users/${user.uid}/following/${profileTarget.uid}`;
     try {
-      if (profileFollowing) {
+      if (wasFollowing) {
         await FirebaseFirestore.deleteDocument({ reference });
-        setProfileFollowing(false);
       } else {
         await FirebaseFirestore.setDocument({
           reference,
           data: { targetUid: profileTarget.uid, createdAt: Date.now() }
         });
-        setProfileFollowing(true);
       }
     } catch (error: any) {
       console.error('Follow update failed:', error);
+      setProfileFollowing(wasFollowing);
       setAlertMessage(`Follow update failed: ${error?.message || 'Please check your connection and try again.'}`, 'error');
     } finally {
       setFollowLoading(false);
@@ -3635,16 +3749,20 @@ function App() {
   }, [chatTarget, user]);
 
   // Read receipt jab bhi doosre ka naya message aaye (chat khula ho)
+  const lastReadReceiptRef = useRef<Record<string, number>>({});
   useEffect(() => {
     const last = chatMessages[chatMessages.length - 1];
     if (!chatTarget || !user || !last || last.senderId === user.uid) return;
     const chatId = chatIdFor(user.uid, chatTarget.uid);
+    const lastTs = last.createdAt || 0;
+    if ((lastReadReceiptRef.current[chatId] || 0) >= lastTs) return;
+    lastReadReceiptRef.current[chatId] = lastTs;
     (async () => {
       try {
         const { snapshot } = await FirebaseFirestore.getDocument({ reference: `chats/${chatId}` });
         const data: any = snapshot?.data;
         if (!data?.participants) return;
-        if ((data.readAt?.[user.uid] || 0) >= (last.createdAt || 0)) return;
+        if ((data.readAt?.[user.uid] || 0) >= lastTs) return;
         await FirebaseFirestore.setDocument({
           reference: `chats/${chatId}`,
           data: { readAt: { ...(data.readAt || {}), [user.uid]: Date.now() } },
@@ -3935,7 +4053,7 @@ function App() {
         >
           <div className="w-10 h-10 rounded-full overflow-hidden bg-indigo-600 text-white flex items-center justify-center text-sm font-black shrink-0">
             {profileImage ? (
-              <img src={profileImage} alt={displayName} className="w-full h-full object-cover" />
+              <img src={profileImage} alt={displayName} width={40} height={40} loading="lazy" decoding="async" className="w-full h-full object-cover" />
             ) : (
               (displayName?.[0] || user?.email?.[0] || 'U').toUpperCase()
             )}
@@ -4055,7 +4173,7 @@ function App() {
             title="Profile"
           >
             {profileImage ? (
-              <img src={profileImage} alt="Profile" className="w-full h-full object-cover" />
+              <img src={profileImage} alt="Profile" width={36} height={36} loading="lazy" decoding="async" className="w-full h-full object-cover" />
             ) : (
               <span className="text-xs font-black">{(displayName?.[0] || user?.email?.[0] || 'U').toUpperCase()}</span>
             )}
@@ -4130,7 +4248,7 @@ function App() {
         )}
 
         {activeTab === 'learn' && (
-          <div className="flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50">
+          <div key="tab-learn" className="tab-transition flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50">
             <div className="max-w-4xl mx-auto">
               {/* Premium Hero Section */}
               <div className="mb-6 relative">
@@ -4315,7 +4433,7 @@ function App() {
         )}
 
         {activeTab === 'grammar' && (
-          <div className="flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50">
+          <div key="tab-grammar" className="tab-transition flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50">
             <div className="max-w-4xl mx-auto">
               {/* Learn Tools switch */}
               <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-2xl mb-5 max-w-xs">
@@ -4755,7 +4873,7 @@ function App() {
           </div>
         )}
         {activeTab === 'test' && (
-          <div className={`flex-1 p-5 lg:p-8 relative transition-colors duration-500 bg-slate-50`}>
+          <div key="tab-test" className={`tab-transition flex-1 p-5 lg:p-8 relative transition-colors duration-500 bg-slate-50`}>
             <div className="max-w-2xl mx-auto text-center">
               
               {/* --- TEST HUB --- */}
@@ -4935,33 +5053,93 @@ function App() {
 
                       {testMode === 'listen-type' ? (
                         <div className="max-w-sm mx-auto space-y-3">
+                          {(() => {
+                            const currentWord = testWords[currentTestWordIndex] || '';
+                            const wordObj = completeWordPool.find(w => (w.word || '').toLowerCase() === currentWord.toLowerCase());
+                            const maskedWord = currentWord
+                              ? `${currentWord[0].toUpperCase()} ${'_ '.repeat(Math.max(0, currentWord.length - 1)).trim()} (${currentWord.length} letters)`
+                              : '';
+                            return (
+                              <div className="text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowListenHint(prev => !prev)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 transition-colors"
+                                >
+                                  <Lightbulb className="w-3.5 h-3.5" />
+                                  {showListenHint ? 'Hide Hint' : 'Show Hint'}
+                                </button>
+                                {showListenHint && (
+                                  <div className="mt-2.5 p-3 bg-amber-50/70 border border-amber-200 rounded-2xl text-left space-y-1">
+                                    {maskedWord && (
+                                      <p className="text-xs font-black text-amber-900 tracking-wider">{maskedWord}</p>
+                                    )}
+                                    {wordObj?.meaning && (
+                                      <p className="text-xs font-bold text-slate-700">Meaning: {wordObj.meaning}</p>
+                                    )}
+                                    {wordObj?.example && wordObj?.word && (
+                                      <p className="text-[11px] font-medium text-slate-500 italic">
+                                        &ldquo;{wordObj.example.replace(new RegExp(wordObj.word, 'gi'), '_____')}&rdquo;
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                           <input
                             type="text"
                             value={typedAnswer}
+                            disabled={feedbackState !== 'none'}
                             onChange={e => setTypedAnswer(e.target.value)}
-                            className="w-full p-4 bg-slate-50 border-2 border-slate-100 rounded-2xl text-xl font-black text-center outline-none focus:border-indigo-500 transition-all"
+                            className="w-full p-4 bg-slate-50 border-2 border-slate-100 rounded-2xl text-xl font-black text-center outline-none focus:border-indigo-500 transition-all disabled:opacity-60"
                             placeholder="Type what you hear..."
                             autoFocus
-                            onKeyDown={e => e.key === 'Enter' && handleAnswerSubmit(typedAnswer)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' && feedbackState === 'none') {
+                                handleAnswerSubmit(typedAnswer);
+                              }
+                            }}
                           />
                           <button
+                            disabled={feedbackState !== 'none'}
                             onClick={() => handleAnswerSubmit(typedAnswer)}
-                            className="w-full py-3.5 bg-slate-900 text-white rounded-2xl font-black text-base shadow-lg active:scale-95 transition-all"
+                            className="w-full py-3.5 bg-slate-900 text-white rounded-2xl font-black text-base shadow-lg active:scale-95 transition-all disabled:opacity-50 disabled:pointer-events-none"
                           >
                             Check Answer
                           </button>
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 gap-2 max-w-sm mx-auto">
-                          {mcqOptions[currentTestWordIndex]?.map((opt, i) => (
-                            <button
-                              key={i}
-                              onClick={() => handleAnswerSubmit(opt)}
-                              className="px-2 py-3.5 bg-white border-2 border-slate-100 rounded-xl font-bold text-slate-700 hover:border-indigo-500 hover:bg-indigo-50 transition-all active:scale-95 text-sm sm:text-base break-words"
-                            >
-                              {opt}
-                            </button>
-                          ))}
+                          {mcqOptions[currentTestWordIndex]?.map((opt, i) => {
+                            const correctWord = (testWords[currentTestWordIndex] || '').toLowerCase();
+                            const optLower = (opt || '').toLowerCase();
+                            const isLocked = feedbackState !== 'none';
+                            const isThisCorrect = optLower === correctWord;
+                            const isThisSelected = (selectedOption || '').toLowerCase() === optLower;
+
+                            let btnStyle = 'bg-white border-slate-100 text-slate-700 hover:border-indigo-500 hover:bg-indigo-50';
+                            if (isLocked) {
+                              if (isThisCorrect) {
+                                btnStyle = 'bg-green-50 border-green-500 text-green-700';
+                              } else if (isThisSelected) {
+                                btnStyle = 'bg-rose-50 border-rose-500 text-rose-700';
+                              } else {
+                                btnStyle = 'bg-slate-50 border-slate-100 text-slate-400 opacity-60';
+                              }
+                            }
+
+                            return (
+                              <button
+                                key={i}
+                                disabled={isLocked}
+                                onClick={() => handleAnswerSubmit(opt)}
+                                className={`px-2 py-3.5 border-2 rounded-xl font-bold transition-all active:scale-95 text-sm sm:text-base break-words disabled:pointer-events-none ${btnStyle}`}
+                              >
+                                {opt}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -4997,6 +5175,59 @@ function App() {
                         </div>
                       </div>
 
+                      {testWords.length > 0 && (
+                        <div className="text-left mb-5">
+                          <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2.5">
+                            Words &amp; Meanings Review
+                          </p>
+                          <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                            {testWords.map((word, idx) => {
+                              const userAns = userAnswers[idx] || '';
+                              const isCorrect = userAns.toLowerCase() === (word || '').toLowerCase();
+                              const wordObj = completeWordPool.find(
+                                w => (w.word || '').toLowerCase() === (word || '').toLowerCase()
+                              );
+                              return (
+                                <div
+                                  key={`${word}-${idx}`}
+                                  className={`p-3 rounded-2xl border flex items-start justify-between gap-2.5 ${
+                                    isCorrect
+                                      ? 'bg-green-50/70 border-green-200'
+                                      : 'bg-rose-50/70 border-rose-200'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-sm font-black text-slate-900">{word}</span>
+                                      <span
+                                        className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                                          isCorrect
+                                            ? 'bg-green-100 text-green-700'
+                                            : 'bg-rose-100 text-rose-700'
+                                        }`}
+                                      >
+                                        {isCorrect ? 'Correct' : userAns ? `Your: ${userAns}` : 'Time Out'}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs font-semibold text-slate-600 mt-1">
+                                      {wordObj?.meaning || 'Meaning not available'}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => playWord(word)}
+                                    className="w-8 h-8 shrink-0 rounded-xl bg-white border border-slate-200 text-indigo-600 flex items-center justify-center hover:bg-indigo-50 transition-colors"
+                                    aria-label={`Listen to ${word}`}
+                                  >
+                                    <Volume2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       <button
                         onClick={() => {
                           setTestState('start');
@@ -5031,9 +5262,20 @@ function App() {
                         <ChevronLeft className="w-4 h-4" /> {dailyStory ? 'All Episodes' : 'Back'}
                       </button>
                       {dailyStory ? (
-                        <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          {dailyStory.source === 'admin' ? "Editor's Pick" : 'AI Story'}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {isAdmin && dailyStory.id && dailyStory.id !== 'fallback_1' && (
+                            <button
+                              type="button"
+                              onClick={() => startAdminEditStory(dailyStory)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-black uppercase tracking-wider hover:bg-indigo-100"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          )}
+                          <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {dailyStory.source === 'admin' ? "Editor's Pick" : 'AI Story'}
+                          </span>
+                        </div>
                       ) : (
                         <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                           {stories.length} {stories.length === 1 ? 'Episode' : 'Episodes'}
@@ -5052,55 +5294,84 @@ function App() {
                           const isRead = storyReadIds.includes(storyKey);
                           const ytDuration = formatYoutubeDuration(story.content);
                           return (
-                            <button
+                            <div
                               key={storyKey}
-                              onClick={() => {
-                                stopStoryAudio(true);
-                                setDailyStory(story);
-                                setShowStoryHindi(false);
-                              }}
-                              className="w-full flex items-start gap-3 p-2 rounded-2xl bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-emerald-300 transition-all text-left group active:scale-[0.99] shadow-2xs"
+                              className="w-full flex items-start gap-2 p-2 rounded-2xl bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-emerald-300 transition-all group shadow-2xs"
                             >
-                              {/* YouTube-style 16:9 Thumbnail */}
-                              <div className="relative w-36 sm:w-44 aspect-video rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-emerald-600 to-teal-700 flex items-center justify-center border border-slate-200/80">
-                                {story.imageUrl ? (
-                                  <img
-                                    src={story.imageUrl}
-                                    alt={story.title}
-                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                                  />
-                                ) : (
-                                  <BookOpen className="w-8 h-8 text-white/90" />
-                                )}
-                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black tracking-wider shadow-xs">
-                                  EP {idx + 1}
-                                </span>
-                                <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
-                                  {ytDuration}
-                                </span>
-                              </div>
-
-                              {/* YouTube-style Right Info */}
-                              <div className="min-w-0 flex-1 py-0.5">
-                                <h3 className="text-sm sm:text-base font-bold text-slate-900 line-clamp-2 leading-snug group-hover:text-emerald-700 transition-colors">
-                                  {story.title}
-                                </h3>
-                                <p className="text-[11px] font-semibold text-slate-500 mt-1 truncate">
-                                  Episode {idx + 1} • {story.source === 'admin' ? "Editor's Pick" : 'AI Story'}
-                                </p>
-                                <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[10px] font-bold text-slate-400">
-                                  <span>{formatStoryDuration(story.content)}</span>
-                                  {story.date && <span>• {story.date}</span>}
-                                  {isRead && (
-                                    <span className="inline-flex items-center gap-0.5 text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full">
-                                      <CheckCircle className="w-2.5 h-2.5" /> Read
-                                    </span>
+                              <button
+                                onClick={() => {
+                                  stopStoryAudio(true);
+                                  setDailyStory(story);
+                                  setShowStoryHindi(false);
+                                }}
+                                className="flex-1 min-w-0 flex items-start gap-3 text-left active:scale-[0.99]"
+                              >
+                                {/* YouTube-style 16:9 Thumbnail */}
+                                <div className="relative w-36 sm:w-44 aspect-video rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-emerald-600 to-teal-700 flex items-center justify-center border border-slate-200/80">
+                                  {story.imageUrl ? (
+                                    <img
+                                      src={story.imageUrl}
+                                      alt={story.title}
+                                      width={176}
+                                      height={99}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                    />
+                                  ) : (
+                                    <BookOpen className="w-8 h-8 text-white/90" />
                                   )}
+                                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black tracking-wider shadow-xs">
+                                    EP {idx + 1}
+                                  </span>
+                                  <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
+                                    {ytDuration}
+                                  </span>
                                 </div>
-                              </div>
-                            </button>
+
+                                {/* YouTube-style Right Info */}
+                                <div className="min-w-0 flex-1 py-0.5">
+                                  <h3 className="text-sm sm:text-base font-bold text-slate-900 line-clamp-2 leading-snug group-hover:text-emerald-700 transition-colors">
+                                    {story.title}
+                                  </h3>
+                                  <p className="text-[11px] font-semibold text-slate-500 mt-1 truncate">
+                                    Episode {idx + 1} • {story.source === 'admin' ? "Editor's Pick" : 'AI Story'}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[10px] font-bold text-slate-400">
+                                    <span>{formatStoryDuration(story.content)}</span>
+                                    {story.date && <span>• {story.date}</span>}
+                                    {isRead && (
+                                      <span className="inline-flex items-center gap-0.5 text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full">
+                                        <CheckCircle className="w-2.5 h-2.5" /> Read
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </button>
+                              {isAdmin && story.id && story.id !== 'fallback_1' && (
+                                <button
+                                  type="button"
+                                  onClick={() => startAdminEditStory(story)}
+                                  className="shrink-0 p-2 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100 hover:bg-indigo-100 transition-colors"
+                                  title="Edit story"
+                                  aria-label={`Edit ${story.title}`}
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                              )}
+                            </div>
                           );
                         })}
+                        {storyHasMore && storyNextCursor !== null && (
+                          <button
+                            type="button"
+                            disabled={storyLoadingMore}
+                            onClick={() => prefetchStories(storyNextCursor)}
+                            className="w-full py-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-black hover:bg-emerald-100 disabled:opacity-50 transition-colors"
+                          >
+                            {storyLoadingMore ? 'Loading...' : 'Load More Episodes'}
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <>
@@ -5120,6 +5391,10 @@ function App() {
                             <img
                               src={dailyStory.imageUrl}
                               alt={dailyStory.title}
+                              width={600}
+                              height={224}
+                              loading="lazy"
+                              decoding="async"
                               className="w-full max-h-56 object-cover"
                             />
                           </div>
@@ -5274,7 +5549,7 @@ function App() {
         )}
 
         {activeTab === 'profile' && (
-          <div className="flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50/50">
+          <div key="tab-profile" className="tab-transition flex-1 p-4 sm:p-6 lg:p-8 bg-slate-50/50">
             <div className="max-w-5xl mx-auto space-y-5 pb-10 lg:space-y-0 lg:grid lg:grid-cols-2 lg:gap-5 lg:items-start">
               
               {/* Profile Hero */}
@@ -5295,7 +5570,7 @@ function App() {
                     <div className="relative -mt-10 sm:-mt-12 self-center sm:self-auto shrink-0">
                       <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden bg-indigo-600 ring-4 ring-white shadow-lg flex items-center justify-center text-white text-3xl font-black">
                         {profileImage ? (
-                          <img src={profileImage} alt="Profile" className="w-full h-full object-cover" />
+                          <img src={profileImage} alt="Profile" width={96} height={96} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                         ) : (
                           (user?.displayName?.[0] || displayName?.[0] || user?.email?.[0] || 'U').toUpperCase()
                         )}
@@ -5566,7 +5841,7 @@ function App() {
 
                 <div className="space-y-2 relative z-10">
                    {leaderboard.length === 0 ? (
-                      <p className="text-center py-10 text-slate-400 font-bold uppercase tracking-widest animate-pulse">Synchronizing Rankings...</p>
+                      <LeaderboardSkeleton />
                    ) : (
                       (showAllRankings ? leaderboard : leaderboard.slice(0, 5)).map((u, i) => {
                         const isSelf = !!u.uid && u.uid === user?.uid;
@@ -5596,7 +5871,7 @@ function App() {
                         >
                           <div className="w-9 h-9 rounded-xl overflow-hidden bg-white border border-slate-200 shrink-0 flex items-center justify-center">
                              {u.photoURL ? (
-                               <img src={u.photoURL} alt={u.name} className="w-full h-full object-cover" />
+                               <img src={u.photoURL} alt={u.name} width={36} height={36} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                              ) : (
                                <User className="w-4 h-4 text-slate-300" />
                              )}
@@ -5662,9 +5937,15 @@ function App() {
                   </div>
                   <div className="flex items-end justify-between h-24 gap-2">
                     {xpHistory.every(v => !v) ? (
-                      <div className="w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl bg-slate-50 border border-dashed border-slate-200">
+                      <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 px-3 text-center">
                         <p className="text-xs font-bold text-slate-500">No activity yet this week</p>
-                        <p className="text-[10px] font-medium text-slate-400">Finish a test to see your progress here</p>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('test')}
+                          className="text-[10px] font-black text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
+                        >
+                          Start a quick practice →
+                        </button>
                       </div>
                     ) : xpHistory.map((val, i) => {
                       const maxVal = Math.max(...xpHistory, 100);
@@ -5775,25 +6056,59 @@ function App() {
 
                   <div className="p-4 grid grid-cols-1 gap-2 max-h-64 overflow-y-auto">
                     {savedWords.length === 0 ? (
-                      <div className="py-8 text-center text-slate-400 italic text-xs">No words saved yet.</div>
-                    ) : savedWords.filter(w => (w.word || '').toLowerCase().includes((savedSearchQuery || '').toLowerCase())).length === 0 ? (
-                      <div className="py-8 text-center text-slate-400 italic text-xs">No matching words found.</div>
-                    ) : (
-                      savedWords
-                        .filter(w => (w.word || '').toLowerCase().includes((savedSearchQuery || '').toLowerCase()))
-                        .sort((a,b) => b.savedAt - a.savedAt)
-                        .map((sw, idx) => (
-                        <div key={idx} className="flex items-center justify-between p-3 bg-slate-50/50 rounded-xl border border-slate-100">
-                          <div className="flex-1">
-                            <p className="text-sm font-bold text-slate-900 capitalize">{sw.word}</p>
-                            <p className="text-[10px] text-slate-500 line-clamp-1">{sw.meaning}</p>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button onClick={() => playWord(sw.word)} className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"><Volume2 className="w-4 h-4"/></button>
-                            <button onClick={() => toggleSaveWord(sw)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors"><Trash2 className="w-4 h-4"/></button>
-                          </div>
+                      <div className="py-8 px-4 text-center flex flex-col items-center gap-2">
+                        <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-500 flex items-center justify-center">
+                          <Bookmark className="w-5 h-5" />
                         </div>
-                      ))
+                        <p className="text-slate-600 font-bold text-xs">No words saved yet</p>
+                        <p className="text-slate-400 text-[11px]">Bookmark words from Learn or Dictionary to review them here.</p>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('learn')}
+                          className="mt-1 px-3.5 py-1.5 rounded-xl bg-indigo-50 text-indigo-600 text-[11px] font-black hover:bg-indigo-100 transition-colors"
+                        >
+                          Explore Words
+                        </button>
+                      </div>
+                    ) : savedWords.filter(w => (w.word || '').toLowerCase().includes((debouncedSavedSearch || '').toLowerCase())).length === 0 ? (
+                      <div className="py-8 px-4 text-center flex flex-col items-center gap-2">
+                        <Search className="w-6 h-6 text-slate-300" />
+                        <p className="text-slate-500 font-bold text-xs">No matching words found</p>
+                        <button
+                          type="button"
+                          onClick={() => setSavedSearchQuery('')}
+                          className="px-3 py-1 rounded-lg bg-slate-100 text-slate-600 text-[11px] font-bold hover:bg-slate-200 transition-colors"
+                        >
+                          Clear Search
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {savedWords
+                          .filter(w => (w.word || '').toLowerCase().includes((debouncedSavedSearch || '').toLowerCase()))
+                          .sort((a,b) => b.savedAt - a.savedAt)
+                          .slice(0, savedWordsLimit)
+                          .map((sw, idx) => (
+                          <div key={idx} className="flex items-center justify-between gap-2 p-3 bg-slate-50/50 rounded-xl border border-slate-100 min-w-0">
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-bold text-slate-900 capitalize truncate">{sw.word}</p>
+                              <p className="text-[10px] text-slate-500 line-clamp-1 break-words">{sw.meaning}</p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button onClick={() => playWord(sw.word)} className="p-2 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"><Volume2 className="w-4 h-4"/></button>
+                              <button onClick={() => toggleSaveWord(sw)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors"><Trash2 className="w-4 h-4"/></button>
+                            </div>
+                          </div>
+                        ))}
+                        {savedWords.filter(w => (w.word || '').toLowerCase().includes((debouncedSavedSearch || '').toLowerCase())).length > savedWordsLimit && (
+                          <button
+                            onClick={() => setSavedWordsLimit(prev => prev + 20)}
+                            className="w-full py-2 text-xs font-black text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
+                          >
+                            Load More Saved Words
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -5887,7 +6202,7 @@ function App() {
 
 
         {activeTab === 'dictionary' && (
-          <div className="flex-1 p-4 sm:p-6 lg:p-8">
+          <div key="tab-dictionary" className="tab-transition flex-1 p-4 sm:p-6 lg:p-8">
             <div className="max-w-3xl mx-auto">
               {/* Header */}
               <div className="mb-5 flex items-center gap-3">
@@ -5980,6 +6295,9 @@ function App() {
                   )}
                 </div>
               )}
+
+              {/* Loading Skeleton */}
+              {dictLoading && <DictionarySkeleton />}
 
               {/* Empty State / Search Hints */}
               {!dictResult && !dictLoading && !dictError && (
@@ -6251,7 +6569,7 @@ function App() {
         )}
 
         {activeTab === 'ai-coach' && (
-          <div className="flex-1 min-h-0 max-w-3xl mx-auto w-full flex flex-col bg-slate-50">
+          <div key="tab-ai-coach" className="tab-transition flex-1 min-h-0 max-w-3xl mx-auto w-full flex flex-col bg-slate-50">
             {/* AI Header */}
             <div className="p-4 bg-white border-b border-slate-200 flex items-center justify-between sticky top-0 z-10">
               <div className="flex items-center gap-3">
@@ -6704,7 +7022,7 @@ function App() {
                       >
                         <div className="w-11 h-11 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center">
                           {info.photoURL ? (
-                            <img src={info.photoURL} alt={info.name} className="w-full h-full object-cover" />
+                            <img src={info.photoURL} alt={info.name} width={44} height={44} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           ) : (
                             <User className="w-5 h-5 text-slate-300" />
                           )}
@@ -6752,7 +7070,7 @@ function App() {
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="w-14 h-14 rounded-2xl overflow-hidden bg-indigo-50 border border-indigo-100 flex items-center justify-center shrink-0">
                       {profileTarget.photoURL ? (
-                        <img src={profileTarget.photoURL} alt="" className="w-full h-full object-cover" />
+                        <img src={profileTarget.photoURL} alt="" width={56} height={56} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       ) : (
                         <User className="w-6 h-6 text-indigo-300" />
                       )}
@@ -6839,7 +7157,7 @@ function App() {
                 </button>
                 <div className="w-10 h-10 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center">
                   {chatTarget.photoURL ? (
-                    <img src={chatTarget.photoURL} alt={chatTarget.name} className="w-full h-full object-cover" />
+                    <img src={chatTarget.photoURL} alt={chatTarget.name} width={40} height={40} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                   ) : (
                     <User className="w-5 h-5 text-slate-300" />
                   )}
@@ -7159,17 +7477,17 @@ function App() {
               <div className="flex justify-between items-center mb-4">
                 <div>
                   <h3 className="text-xl font-black text-slate-900">
-                    {adminModalTab === 'story' ? 'Daily Story (Admin)' : isBulkMode ? 'Bulk Upload Words' : 'Add Global Word'}
+                    {adminModalTab === 'story' ? (editingStoryId ? 'Edit Story (Admin)' : 'Daily Story (Admin)') : isBulkMode ? 'Bulk Upload Words' : 'Add Global Word'}
                   </h3>
                   <div className="flex items-center gap-3 mt-1.5">
                     <button
-                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(false); }}
+                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(false); setEditingStoryId(null); }}
                       className={`text-xs font-bold uppercase ${adminModalTab === 'word' && !isBulkMode ? 'text-indigo-600 underline' : 'text-slate-400'}`}
                     >
                       Single Word
                     </button>
                     <button
-                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(true); }}
+                      onClick={() => { setAdminModalTab('word'); setIsBulkMode(true); setEditingStoryId(null); }}
                       className={`text-xs font-bold uppercase ${adminModalTab === 'word' && isBulkMode ? 'text-indigo-600 underline' : 'text-slate-400'}`}
                     >
                       Bulk Words
@@ -7182,7 +7500,16 @@ function App() {
                     </button>
                   </div>
                 </div>
-                <button onClick={() => setAdminAddModalOpen(false)} className="p-2 hover:bg-slate-100 rounded-full"><X className="w-5 h-5" /></button>
+                <button
+                  onClick={() => {
+                    setAdminAddModalOpen(false);
+                    setEditingStoryId(null);
+                    setAdminStoryForm({ title: '', content: '', hindiSummary: '', imageUrl: '', wordsText: '' });
+                  }}
+                  className="p-2 hover:bg-slate-100 rounded-full"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
               {adminModalTab === 'story' ? (
                 <div className="space-y-3">
@@ -7212,7 +7539,7 @@ function App() {
                     </div>
                     {adminStoryForm.imageUrl && (
                       <div className="relative rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
-                        <img src={adminStoryForm.imageUrl} alt="Story preview" className="w-full max-h-36 object-cover" />
+                        <img src={adminStoryForm.imageUrl} alt="Story preview" width={600} height={144} loading="lazy" decoding="async" className="w-full max-h-36 object-cover" />
                         <button
                           type="button"
                           onClick={() => setAdminStoryForm(prev => ({ ...prev, imageUrl: '' }))}
@@ -7247,7 +7574,7 @@ function App() {
                     disabled={isAiLoading}
                     className="w-full py-3.5 bg-emerald-600 text-white rounded-xl font-black uppercase tracking-widest hover:bg-emerald-700 disabled:opacity-50 shadow-lg flex items-center justify-center gap-2"
                   >
-                    {isAiLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <><BookOpen className="w-5 h-5" /> Add Story to Serial</>}
+                    {isAiLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <><BookOpen className="w-5 h-5" /> {editingStoryId ? 'Update Story' : 'Add Story to Serial'}</>}
                   </button>
                 </div>
               ) : (
@@ -7427,7 +7754,9 @@ const CallOverlay = ({ isOpen, onClose, isListening, isSpeaking, lastMessage }: 
 export default function SafeApp() {
   return (
     <ErrorBoundary>
-      <App />
+      <MotionConfig reducedMotion="user">
+        <App />
+      </MotionConfig>
     </ErrorBoundary>
   );
 }

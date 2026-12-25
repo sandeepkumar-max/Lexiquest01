@@ -10,21 +10,105 @@ setGlobalOptions({ region: 'asia-south1', maxInstances: 20, timeoutSeconds: 20, 
 const GEMINI_API_KEY = defineSecret('GEMINI_API_KEY');
 const GEMINI_MODEL = defineString('GEMINI_MODEL', { default: 'gemini-3.5-flash-lite' });
 const ADMIN_EMAIL = defineString('ADMIN_EMAIL', { default: '' });
+const ALLOWED_ORIGINS = defineString('ALLOWED_ORIGINS', { default: '' });
 const db = admin.firestore();
 const FREE_AI_LIMIT = 10;
 const FREE_DICTIONARY_LIMIT = 10;
 const DICTIONARY_BONUS = 10;
+const DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 let verifierKeys = { expiresAt: 0, byId: new Map() };
+
+function assertSafeDocId(value, code = 'INVALID_ID', message = 'Invalid identifier.') {
+  const id = String(value || '').trim();
+  if (!DOC_ID_RE.test(id)) throw httpError(400, code, message);
+  return id;
+}
+
+// Lightweight sliding-window rate limiter per Cloud Function instance
+const MAX_RATE_KEYS = 2000;
+const rateBuckets = new Map();
+
+function enforceRateLimit(key, maxRequests, windowMs) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    if (rateBuckets.size >= MAX_RATE_KEYS) {
+      const oldest = rateBuckets.keys().next().value;
+      if (oldest !== undefined) rateBuckets.delete(oldest);
+    }
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return;
+  }
+  bucket.count += 1;
+  if (bucket.count > maxRequests) {
+    const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    const err = httpError(429, 'RATE_LIMITED', 'Too many requests. Please slow down and try again shortly.');
+    err.retryAfterSec = retryAfterSec;
+    throw err;
+  }
+}
+
+function getClientIp(req) {
+  const fwd = String(req.get('x-forwarded-for') || '').split(',')[0].trim();
+  return fwd || req.ip || 'unknown';
+}
+
+// Lightweight per-instance TTL cache (reduces repeated Firestore reads on warm Cloud Function instances)
+const MAX_CACHE_ENTRIES = 500;
+const memoryCache = new Map();
+
+function getCache(key) {
+  const hit = memoryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() >= hit.expiresAt) {
+    memoryCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCache(key, value, ttlMs) {
+  if (memoryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey !== undefined) memoryCache.delete(oldestKey);
+  }
+  memoryCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function invalidateCachePrefix(prefix) {
+  for (const key of memoryCache.keys()) {
+    if (key.startsWith(prefix)) memoryCache.delete(key);
+  }
+}
 
 const indiaDay = () => new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
 }).format(new Date());
 
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'capacitor://localhost',
+  'http://localhost',
+  'https://localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
 function cors(req, res) {
-  // Capacitor requests have no browser Origin. Restrict this when a public web origin is added.
-  res.set('Access-Control-Allow-Origin', '*');
+  const origin = req.get('origin');
+  const extraOrigins = String(ALLOWED_ORIGINS.value() || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (origin && (DEFAULT_ALLOWED_ORIGINS.has(origin) || extraOrigins.includes(origin))) {
+    res.set('Access-Control-Allow-Origin', origin);
+    res.set('Vary', 'Origin');
+  }
   res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Cache-Control', 'no-store');
   if (req.method === 'OPTIONS') { res.status(204).send(''); return true; }
   return false;
 }
@@ -42,7 +126,8 @@ async function requireUser(req) {
 }
 
 function isUnlimitedUser(token) {
-  return token.admin === true || token.premium === true || (!!ADMIN_EMAIL.value() && token.email === ADMIN_EMAIL.value());
+  const verifiedAdminEmail = token.email_verified === true && !!ADMIN_EMAIL.value() && token.email === ADMIN_EMAIL.value();
+  return token.admin === true || token.premium === true || verifiedAdminEmail;
 }
 
 function usageFrom(data, unlimited) {
@@ -104,12 +189,19 @@ async function refund(uid, kind, unlimited) {
 }
 
 function handler(fn, options = {}) {
-  return onRequest({ ...options, secrets: options.secrets || [] }, async (req, res) => {
+  const { rateLimit, ...fnOptions } = options;
+  return onRequest({ ...fnOptions, secrets: fnOptions.secrets || [] }, async (req, res) => {
     if (cors(req, res)) return;
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed', code: 'METHOD_NOT_ALLOWED' });
-    try { await fn(req, res); }
+    try {
+      if (rateLimit) {
+        enforceRateLimit(`ip:${req.path}:${getClientIp(req)}`, rateLimit.max, rateLimit.windowMs);
+      }
+      await fn(req, res);
+    }
     catch (error) {
       const status = error.status || 500;
+      if (error.retryAfterSec) res.set('Retry-After', String(error.retryAfterSec));
       if (status >= 500) logger.error(error);
       res.status(status).json({ error: error.message || 'Something went wrong.', code: error.code || 'SERVER_ERROR' });
     }
@@ -118,11 +210,13 @@ function handler(fn, options = {}) {
 
 exports.usage = handler(async (req, res) => {
   const token = await requireUser(req);
+  enforceRateLimit(`uid:usage:${token.uid}`, 30, 60_000);
   res.json({ usage: await readUsage(token.uid, isUnlimitedUser(token)) });
-});
+}, { rateLimit: { max: 40, windowMs: 60_000 } });
 
 exports.ai = handler(async (req, res) => {
   const token = await requireUser(req);
+  enforceRateLimit(`uid:ai:${token.uid}`, 20, 60_000);
   const text = String(req.body?.text || '').trim();
   const history = Array.isArray(req.body?.history) ? req.body.history.slice(-2) : [];
   const instruction = String(req.body?.instruction || "You are Lexi, LexiQuest's fast English-learning coach. Reply in the user's language: English for English, Hinglish for Hindi. Be accurate and concise (max two sentences).").slice(0, 4000);
@@ -153,23 +247,30 @@ exports.ai = handler(async (req, res) => {
     await refund(token.uid, 'ai', unlimited);
     throw error;
   }
-}, { secrets: [GEMINI_API_KEY] });
+}, { secrets: [GEMINI_API_KEY], rateLimit: { max: 30, windowMs: 60_000 } });
 
 exports.dictionary = handler(async (req, res) => {
   const token = await requireUser(req);
+  enforceRateLimit(`uid:dict:${token.uid}`, 30, 60_000);
   const word = String(req.body?.word || '').trim().toLowerCase();
   if (!/^[a-z][a-z '-]{0,62}$/i.test(word)) throw httpError(400, 'INVALID_WORD', 'Enter a valid English word.');
   const unlimited = isUnlimitedUser(token);
   const usage = await consume(token.uid, 'dictionary', unlimited);
   try {
-    const cacheRef = db.doc(`dictionary_cache/${encodeURIComponent(word)}`); const cached = await cacheRef.get();
-    let entry = cached.exists ? cached.data()?.entry : null;
+    const dictCacheKey = `dict:${word}`;
+    let entry = getCache(dictCacheKey);
     if (!entry) {
-      const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
-      if (!response.ok) throw httpError(response.status === 404 ? 404 : 502, response.status === 404 ? 'WORD_NOT_FOUND' : 'DICTIONARY_UNAVAILABLE', response.status === 404 ? `\"${word}\" was not found.` : 'Dictionary is temporarily unavailable.');
-      const data = await response.json(); entry = data?.[0];
-      if (!entry) throw httpError(404, 'WORD_NOT_FOUND', `\"${word}\" was not found.`);
-      await cacheRef.set({ entry, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+      const cacheRef = db.doc(`dictionary_cache/${encodeURIComponent(word)}`);
+      const cached = await cacheRef.get();
+      entry = cached.exists ? cached.data()?.entry : null;
+      if (!entry) {
+        const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
+        if (!response.ok) throw httpError(response.status === 404 ? 404 : 502, response.status === 404 ? 'WORD_NOT_FOUND' : 'DICTIONARY_UNAVAILABLE', response.status === 404 ? `\"${word}\" was not found.` : 'Dictionary is temporarily unavailable.');
+        const data = await response.json(); entry = data?.[0];
+        if (!entry) throw httpError(404, 'WORD_NOT_FOUND', `\"${word}\" was not found.`);
+        await cacheRef.set({ entry, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+      }
+      setCache(dictCacheKey, entry, 10 * 60 * 1000);
     }
     res.json({ entry, usage });
   } catch (error) {
@@ -182,11 +283,12 @@ exports.dictionary = handler(async (req, res) => {
 // Until it is configured, no client can grant itself dictionary credits.
 exports.createRewardSession = handler(async (req, res) => {
   const token = await requireUser(req);
+  enforceRateLimit(`uid:reward:${token.uid}`, 5, 60_000);
   if (isUnlimitedUser(token)) throw httpError(400, 'NOT_ELIGIBLE', 'Premium users do not need reward credits.');
   const id = db.collection('reward_sessions').doc().id;
   await db.doc(`reward_sessions/${id}`).set({ uid: token.uid, state: 'pending', createdAt: admin.firestore.FieldValue.serverTimestamp(), expiresAt: Date.now() + 10 * 60 * 1000 });
   res.json({ sessionId: id, bonus: DICTIONARY_BONUS });
-});
+}, { rateLimit: { max: 10, windowMs: 60_000 } });
 
 async function getVerifierKey(keyId) {
   if (Date.now() >= verifierKeys.expiresAt) {
@@ -222,10 +324,9 @@ exports.admobRewardCallback = onRequest(async (req, res) => {
   if (req.method !== 'GET') return res.status(405).send('Method not allowed');
   try {
     const params = await verifyAdMobSsv(req);
-    const sessionId = String(params.get('custom_data') || '');
-    const uid = String(params.get('user_id') || '');
-    const transactionId = String(params.get('transaction_id') || '');
-    if (!sessionId || !uid || !transactionId) throw new Error('Missing reward session data');
+    const sessionId = assertSafeDocId(params.get('custom_data'), 'INVALID_SESSION', 'Invalid reward session');
+    const uid = assertSafeDocId(params.get('user_id'), 'INVALID_UID', 'Invalid user');
+    const transactionId = assertSafeDocId(params.get('transaction_id'), 'INVALID_TX', 'Invalid transaction');
 
     await db.runTransaction(async tx => {
       const sessionRef = db.doc(`reward_sessions/${sessionId}`);
@@ -253,11 +354,13 @@ exports.admobRewardCallback = onRequest(async (req, res) => {
 });
 
 function isAdminUser(token) {
-  return token.admin === true || (!!ADMIN_EMAIL.value() && token.email === ADMIN_EMAIL.value());
+  const verifiedAdminEmail = token.email_verified === true && !!ADMIN_EMAIL.value() && token.email === ADMIN_EMAIL.value();
+  return token.admin === true || verifiedAdminEmail;
 }
 
 exports.dailyStory = handler(async (req, res) => {
   const token = await requireUser(req);
+  enforceRateLimit(`uid:story:${token.uid}`, 30, 60_000);
   const action = String(req.body?.action || 'get').trim().toLowerCase();
   const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.date || '')) ? String(req.body.date) : indiaDay();
 
@@ -280,31 +383,49 @@ exports.dailyStory = handler(async (req, res) => {
   };
 
   if (action === 'list') {
-    const snap = await db.collection('daily_stories').limit(100).get();
-    const stories = snap.docs
-      .map(mapStoryDoc)
-      .filter(s => s.title && s.content)
-      .sort((a, b) => {
-        if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
-        return String(a.date).localeCompare(String(b.date)) || String(a.id).localeCompare(String(b.id));
-      });
-    return res.json({ stories });
+    const limit = Math.min(50, Math.max(1, Number(req.body?.limit) || 20));
+    const cursor = Math.max(0, Number(req.body?.cursor) || 0);
+    let allStories = getCache('story:all');
+    if (!allStories) {
+      const snap = await db.collection('daily_stories').limit(100).get();
+      allStories = snap.docs
+        .map(mapStoryDoc)
+        .filter(s => s.title && s.content)
+        .sort((a, b) => {
+          if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+          return String(a.date).localeCompare(String(b.date)) || String(a.id).localeCompare(String(b.id));
+        });
+      setCache('story:all', allStories, 5 * 60 * 1000);
+    }
+    const stories = allStories.slice(cursor, cursor + limit);
+    const nextCursor = cursor + stories.length;
+    return res.json({
+      stories,
+      nextCursor: nextCursor < allStories.length ? nextCursor : null,
+      hasMore: nextCursor < allStories.length,
+      total: allStories.length,
+    });
   }
 
-  if (action === 'save') {
-    if (!isAdminUser(token)) throw httpError(403, 'FORBIDDEN', 'Only admin can save daily stories.');
-    const title = String(req.body?.title || '').trim().slice(0, 120);
-    const content = String(req.body?.content || '').trim().slice(0, 2000);
-    const hindiSummary = String(req.body?.hindiSummary || '').trim().slice(0, 800);
-    const rawImageUrl = String(req.body?.imageUrl || '').trim();
+  const parseStoryPayload = (body) => {
+    const title = String(body?.title || '').trim().slice(0, 120);
+    const content = String(body?.content || '').trim().slice(0, 2000);
+    const hindiSummary = String(body?.hindiSummary || '').trim().slice(0, 800);
+    const rawImageUrl = String(body?.imageUrl || '').trim();
     const imageUrl = (/^(https:\/\/|data:image\/)/i.test(rawImageUrl) && rawImageUrl.length <= 450000) ? rawImageUrl : '';
-    const rawWords = Array.isArray(req.body?.words) ? req.body.words : [];
+    const rawWords = Array.isArray(body?.words) ? body.words : [];
     const words = rawWords
       .filter(w => w && typeof w.word === 'string' && typeof w.meaning === 'string')
       .map(w => ({ word: w.word.trim().slice(0, 50), meaning: w.meaning.trim().slice(0, 120) }))
       .filter(w => w.word && w.meaning)
       .slice(0, 8);
     if (!title || !content) throw httpError(400, 'INVALID_STORY', 'Story title and content are required.');
+    return { title, content, hindiSummary, imageUrl, words };
+  };
+
+  if (action === 'save') {
+    if (!isAdminUser(token)) throw httpError(403, 'FORBIDDEN', 'Only admin can save daily stories.');
+    const { title, content, hindiSummary, imageUrl, words } = parseStoryPayload(req.body);
     const nowMs = Date.now();
     const storyId = `${targetDate}_${nowMs}`;
     const storyRef = db.doc(`daily_stories/${storyId}`);
@@ -322,15 +443,66 @@ exports.dailyStory = handler(async (req, res) => {
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
     await storyRef.set(story);
+    invalidateCachePrefix('story:');
     return res.json({
       story: { id: storyId, date: targetDate, title, content, hindiSummary, imageUrl, words, source: 'admin', createdAtMs: nowMs },
     });
   }
 
+  if (action === 'update') {
+    if (!isAdminUser(token)) throw httpError(403, 'FORBIDDEN', 'Only admin can update daily stories.');
+    const storyId = assertSafeDocId(req.body?.id, 'INVALID_STORY_ID', 'Valid story id is required.');
+    const { title, content, hindiSummary, imageUrl, words } = parseStoryPayload(req.body);
+    const storyRef = db.doc(`daily_stories/${storyId}`);
+    const existingSnap = await storyRef.get();
+    if (!existingSnap.exists) {
+      throw httpError(404, 'STORY_NOT_FOUND', 'Story not found.');
+    }
+    const existingData = existingSnap.data() || {};
+    const existingDate = existingData.date || targetDate;
+    const existingCreatedAtMs = typeof existingData.createdAtMs === 'number'
+      ? existingData.createdAtMs
+      : (existingData.createdAt && typeof existingData.createdAt.toMillis === 'function' ? existingData.createdAt.toMillis() : Date.now());
+    const existingSource = existingData.source || 'admin';
+    await storyRef.set({
+      id: storyId,
+      date: existingDate,
+      title,
+      content,
+      hindiSummary,
+      imageUrl,
+      words,
+      source: existingSource,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+    invalidateCachePrefix('story:');
+    return res.json({
+      story: {
+        id: storyId,
+        date: existingDate,
+        title,
+        content,
+        hindiSummary,
+        imageUrl,
+        words,
+        source: existingSource,
+        createdAtMs: existingCreatedAtMs,
+      },
+    });
+  }
+
+  const dateCacheKey = `story:date:${targetDate}`;
+  const cachedStory = getCache(dateCacheKey);
+  if (cachedStory) {
+    return res.json({ story: cachedStory });
+  }
+
   const storyRef = db.doc(`daily_stories/${targetDate}`);
   const existing = await storyRef.get();
   if (existing.exists) {
-    return res.json({ story: mapStoryDoc(existing) });
+    const mapped = mapStoryDoc(existing);
+    setCache(dateCacheKey, mapped, 5 * 60 * 1000);
+    return res.json({ story: mapped });
   }
 
   const prompt = `Write a short, inspiring English learning story for Indian learners (110-140 words, simple clear English, 4-5 sentences). Return ONLY valid JSON with keys: "title" (string), "content" (string), "hindiSummary" (1-2 sentence summary in simple Hindi/Hinglish), "words" (array of 4 objects with "word" and "meaning" in Hindi from the story).`;
@@ -360,5 +532,6 @@ exports.dailyStory = handler(async (req, res) => {
     source: 'ai',
   };
   await storyRef.set({ ...story, createdAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+  invalidateCachePrefix('story:');
   return res.json({ story });
-}, { secrets: [GEMINI_API_KEY] });
+}, { secrets: [GEMINI_API_KEY], rateLimit: { max: 40, windowMs: 60_000 } });

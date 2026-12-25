@@ -42,6 +42,11 @@ const Auth: React.FC<AuthProps> = ({ onSuccess }) => {
         const result = await FirebaseAuthentication.signInWithEmailAndPassword({ email, password });
         onSuccess(result.user);
       } else {
+        if (password.length < 8) {
+          setError('Password must be at least 8 characters long.');
+          setLoading(false);
+          return;
+        }
         const result = await FirebaseAuthentication.createUserWithEmailAndPassword({ email, password });
         setSuccess('Account created! Logging you in…');
         setTimeout(() => onSuccess(result.user), 1500);

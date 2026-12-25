@@ -22,8 +22,12 @@ export const getServerUsage = async (): Promise<ServerUsage> => {
   return response.usage;
 };
 
-export const requestLexiApi = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
-  const response = await request<ServerEnvelope<T>>(path, body);
+export const requestLexiApi = async <T>(
+  path: string,
+  body: Record<string, unknown>,
+  options?: { signal?: AbortSignal }
+): Promise<T> => {
+  const response = await request<ServerEnvelope<T>>(path, body, options?.signal);
   emitUsage(response.usage);
   if (!response || response.error) {
     const error = new Error(response?.error || 'Server request failed');
@@ -34,13 +38,18 @@ export const requestLexiApi = async <T>(path: string, body: Record<string, unkno
   return response;
 };
 
-async function request<T>(path: string, body: Record<string, unknown>): Promise<T> {
+async function request<T>(path: string, body: Record<string, unknown>, externalSignal?: AbortSignal): Promise<T> {
   if (!API_BASE_URL) throw new Error('Lexi server is not configured. Please update the app.');
   let token = '';
   try { token = (await FirebaseAuthentication.getIdToken()).token; }
   catch { throw new Error('Please sign in again to use this feature.'); }
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timeout = window.setTimeout(() => controller.abort(), 12_000);
   try {
     const response = await fetch(`${API_BASE_URL}/${path}`, {
@@ -50,5 +59,8 @@ async function request<T>(path: string, body: Record<string, unknown>): Promise<
     const data = await response.json().catch(() => ({}));
     if (!response.ok && !data.error) data.error = `Request failed (${response.status})`;
     return data as T;
-  } finally { window.clearTimeout(timeout); }
+  } finally {
+    window.clearTimeout(timeout);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
 }
