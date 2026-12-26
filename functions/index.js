@@ -376,6 +376,7 @@ exports.dailyStory = handler(async (req, res) => {
       content: data.content || '',
       hindiSummary: data.hindiSummary || '',
       imageUrl: data.imageUrl || '',
+      category: data.category || 'Motivation',
       words: Array.isArray(data.words) ? data.words : [],
       source: data.source || 'ai',
       createdAtMs,
@@ -407,10 +408,14 @@ exports.dailyStory = handler(async (req, res) => {
     });
   }
 
+  const ALLOWED_STORY_CATEGORIES = new Set(['Motivation', 'Horror', 'Emotion', 'Mystery', 'Life', 'Comedy']);
+
   const parseStoryPayload = (body) => {
     const title = String(body?.title || '').trim().slice(0, 120);
-    const content = String(body?.content || '').trim().slice(0, 2000);
-    const hindiSummary = String(body?.hindiSummary || '').trim().slice(0, 800);
+    const content = String(body?.content || '').trim().slice(0, 12000);
+    const hindiSummary = String(body?.hindiSummary || '').trim().slice(0, 1500);
+    const rawCat = String(body?.category || 'Motivation').trim();
+    const category = ALLOWED_STORY_CATEGORIES.has(rawCat) ? rawCat : 'Motivation';
     const rawImageUrl = String(body?.imageUrl || '').trim();
     const imageUrl = (/^(https:\/\/|data:image\/)/i.test(rawImageUrl) && rawImageUrl.length <= 450000) ? rawImageUrl : '';
     const rawWords = Array.isArray(body?.words) ? body.words : [];
@@ -418,14 +423,14 @@ exports.dailyStory = handler(async (req, res) => {
       .filter(w => w && typeof w.word === 'string' && typeof w.meaning === 'string')
       .map(w => ({ word: w.word.trim().slice(0, 50), meaning: w.meaning.trim().slice(0, 120) }))
       .filter(w => w.word && w.meaning)
-      .slice(0, 8);
+      .slice(0, 12);
     if (!title || !content) throw httpError(400, 'INVALID_STORY', 'Story title and content are required.');
-    return { title, content, hindiSummary, imageUrl, words };
+    return { title, content, hindiSummary, imageUrl, category, words };
   };
 
   if (action === 'save') {
     if (!isAdminUser(token)) throw httpError(403, 'FORBIDDEN', 'Only admin can save daily stories.');
-    const { title, content, hindiSummary, imageUrl, words } = parseStoryPayload(req.body);
+    const { title, content, hindiSummary, imageUrl, category, words } = parseStoryPayload(req.body);
     const nowMs = Date.now();
     const storyId = `${targetDate}_${nowMs}`;
     const storyRef = db.doc(`daily_stories/${storyId}`);
@@ -436,6 +441,7 @@ exports.dailyStory = handler(async (req, res) => {
       content,
       hindiSummary,
       imageUrl,
+      category,
       words,
       source: 'admin',
       createdAtMs: nowMs,
@@ -445,14 +451,14 @@ exports.dailyStory = handler(async (req, res) => {
     await storyRef.set(story);
     invalidateCachePrefix('story:');
     return res.json({
-      story: { id: storyId, date: targetDate, title, content, hindiSummary, imageUrl, words, source: 'admin', createdAtMs: nowMs },
+      story: { id: storyId, date: targetDate, title, content, hindiSummary, imageUrl, category, words, source: 'admin', createdAtMs: nowMs },
     });
   }
 
   if (action === 'update') {
     if (!isAdminUser(token)) throw httpError(403, 'FORBIDDEN', 'Only admin can update daily stories.');
     const storyId = assertSafeDocId(req.body?.id, 'INVALID_STORY_ID', 'Valid story id is required.');
-    const { title, content, hindiSummary, imageUrl, words } = parseStoryPayload(req.body);
+    const { title, content, hindiSummary, imageUrl, category, words } = parseStoryPayload(req.body);
     const storyRef = db.doc(`daily_stories/${storyId}`);
     const existingSnap = await storyRef.get();
     if (!existingSnap.exists) {
@@ -471,6 +477,7 @@ exports.dailyStory = handler(async (req, res) => {
       content,
       hindiSummary,
       imageUrl,
+      category,
       words,
       source: existingSource,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -484,6 +491,7 @@ exports.dailyStory = handler(async (req, res) => {
         content,
         hindiSummary,
         imageUrl,
+        category,
         words,
         source: existingSource,
         createdAtMs: existingCreatedAtMs,

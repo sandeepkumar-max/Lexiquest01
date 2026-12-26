@@ -464,6 +464,7 @@ function App() {
   };
 
   // Training & Daily Story State
+  const STORY_CATEGORIES = ['All', 'Motivation', 'Horror', 'Emotion', 'Mystery', 'Life', 'Comedy'] as const;
   type StoryItem = {
     id: string;
     date: string;
@@ -471,6 +472,7 @@ function App() {
     content: string;
     hindiSummary: string;
     imageUrl?: string;
+    category?: string;
     words: { word: string; meaning: string }[];
     source?: string;
     createdAtMs?: number;
@@ -492,6 +494,41 @@ function App() {
     ],
     source: 'ai',
     createdAtMs: 0,
+  };
+
+  const [storyCategoryFilter, setStoryCategoryFilter] = useState<string>('All');
+  const [storyStatusFilter, setStoryStatusFilter] = useState<'all' | 'unread' | 'in-progress' | 'completed'>('all');
+  const [storyProgress, setStoryProgress] = useState<Record<string, number>>(() =>
+    safeParseJSON('storyProgress_v1', {})
+  );
+  const storyProgressSyncTimerRef = useRef<number | null>(null);
+
+  const getStoryKey = (story: StoryItem) => story.id || `${story.date}_${story.title}`;
+
+  const updateStoryProgress = (storyKey: string, pct: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    setStoryProgress((prev) => {
+      const current = prev[storyKey] || 0;
+      if (clamped <= current && clamped < 100) return prev;
+      const next = { ...prev, [storyKey]: clamped };
+      localStorage.setItem('storyProgress_v1', JSON.stringify(next));
+      if (user?.uid) {
+        if (storyProgressSyncTimerRef.current) window.clearTimeout(storyProgressSyncTimerRef.current);
+        storyProgressSyncTimerRef.current = window.setTimeout(() => {
+          FirebaseFirestore.setDocument({
+            reference: `users/${user.uid}`,
+            data: { storyProgress: next },
+            merge: true,
+          }).catch(() => {});
+        }, 1200);
+      }
+      return next;
+    });
+  };
+
+  const getStoryLengthBadge = (content: string) => {
+    const wordCount = content.trim().split(/\s+/).filter(Boolean).length;
+    return wordCount >= 350 ? 'Long' : 'Short';
   };
 
   const formatStoryDuration = (content: string) => {
@@ -671,6 +708,11 @@ function App() {
       const chunkStartTime = Date.now();
 
       setStoryHighlightIdx(chunk.start);
+      if (dailyStory) {
+        const activeKey = getStoryKey(dailyStory);
+        const pct = Math.min(99, Math.max(5, Math.round(((chunk.start + 1) / words.length) * 100)));
+        updateStoryProgress(activeKey, pct);
+      }
       let localWord = 0;
       const scheduleNextWord = (delayMs: number) => {
         if (storyPlaySessionRef.current !== sessionId) return;
@@ -722,7 +764,15 @@ function App() {
     } else if (storyAudioStatus === 'paused') {
       playStoryFromIndex(content, Math.max(0, storyHighlightIdx));
     } else {
-      playStoryFromIndex(content, 0);
+      let startIdx = 0;
+      if (dailyStory) {
+        const pct = storyProgress[getStoryKey(dailyStory)] || 0;
+        if (pct > 5 && pct < 98) {
+          const totalWords = content.trim().split(/\s+/).filter(Boolean).length;
+          startIdx = Math.max(0, Math.floor((pct / 100) * totalWords));
+        }
+      }
+      playStoryFromIndex(content, startIdx);
     }
   };
   const [storyReadIds, setStoryReadIds] = useState<string[]>(() => {
@@ -738,6 +788,7 @@ function App() {
     content: '',
     hindiSummary: '',
     imageUrl: '',
+    category: 'Motivation',
     wordsText: '',
   });
   const [editingStoryId, setEditingStoryId] = useState<string | null>(null);
@@ -847,6 +898,7 @@ function App() {
     const updated = [...storyReadIds, storyKey];
     setStoryReadIds(updated);
     localStorage.setItem('storyReadIds_v1', JSON.stringify(updated));
+    updateStoryProgress(storyKey, 100);
     if (user?.uid) {
       FirebaseFirestore.setDocument({
         reference: `users/${user.uid}`,
@@ -894,6 +946,7 @@ function App() {
       content: story.content || '',
       hindiSummary: story.hindiSummary || '',
       imageUrl: story.imageUrl || '',
+      category: story.category || 'Motivation',
       wordsText,
     });
     setAdminModalTab('story');
@@ -922,6 +975,7 @@ function App() {
         content: adminStoryForm.content.trim(),
         hindiSummary: adminStoryForm.hindiSummary.trim(),
         imageUrl: adminStoryForm.imageUrl.trim(),
+        category: adminStoryForm.category || 'Motivation',
         words,
       });
       if (res?.story) {
@@ -936,7 +990,7 @@ function App() {
         }
       }
       setEditingStoryId(null);
-      setAdminStoryForm({ title: '', content: '', hindiSummary: '', imageUrl: '', wordsText: '' });
+      setAdminStoryForm({ title: '', content: '', hindiSummary: '', imageUrl: '', category: 'Motivation', wordsText: '' });
       setAdminAddModalOpen(false);
       setAlertMessage(isEditing ? 'Story updated successfully!' : 'Story published to Serial list!', 'success');
     } catch (e: any) {
@@ -1758,6 +1812,14 @@ function App() {
     } else if (!isSameDeviceUser) {
       setStoryReadIds([]);
       localStorage.removeItem('storyReadIds_v1');
+    }
+
+    if (userData?.storyProgress && typeof userData.storyProgress === 'object') {
+      setStoryProgress(userData.storyProgress);
+      localStorage.setItem('storyProgress_v1', JSON.stringify(userData.storyProgress));
+    } else if (!isSameDeviceUser) {
+      setStoryProgress({});
+      localStorage.removeItem('storyProgress_v1');
     }
   };
 
@@ -5444,14 +5506,113 @@ function App() {
 
                     {!dailyStory ? (
                       <div className="space-y-3">
-                        <div className="mb-1">
-                          <h2 className="text-lg font-black text-slate-900">Story Serial</h2>
-                          <p className="text-xs font-medium text-slate-500">Tap any episode to watch, read & listen.</p>
-                        </div>
-                        {stories.map((story, idx) => {
-                          const storyKey = story.id || `${story.date}_${story.title}`;
-                          const isRead = storyReadIds.includes(storyKey);
+                        {(() => {
+                          const completedCount = stories.filter((s) => {
+                            const k = getStoryKey(s);
+                            return storyReadIds.includes(k) || (storyProgress[k] || 0) >= 100;
+                          }).length;
+                          const overallPct = stories.length > 0 ? Math.round((completedCount / stories.length) * 100) : 0;
+                          return (
+                            <div className="space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div>
+                                  <h2 className="text-lg font-black text-slate-900">Story Serial</h2>
+                                  <p className="text-xs font-medium text-slate-500">Tap any episode to watch, read & listen.</p>
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <span className="text-xs font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
+                                    {completedCount}/{stories.length} Completed
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className="h-full bg-emerald-500 rounded-full transition-all duration-300"
+                                  style={{ width: `${overallPct}%` }}
+                                />
+                              </div>
+
+                              {/* Category / Mood Filter Chips */}
+                              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                                {STORY_CATEGORIES.map((cat) => (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    onClick={() => setStoryCategoryFilter(cat)}
+                                    className={`px-3 py-1.5 rounded-full text-[11px] font-black shrink-0 transition-all ${
+                                      storyCategoryFilter === cat
+                                        ? 'bg-emerald-600 text-white shadow-xs'
+                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                    }`}
+                                  >
+                                    {cat}
+                                  </button>
+                                ))}
+                              </div>
+
+                              {/* Reading Status Filter */}
+                              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                                {[
+                                  { id: 'all', label: 'All' },
+                                  { id: 'in-progress', label: 'In Progress' },
+                                  { id: 'unread', label: 'Unread' },
+                                  { id: 'completed', label: 'Completed' },
+                                ].map((st) => (
+                                  <button
+                                    key={st.id}
+                                    type="button"
+                                    onClick={() => setStoryStatusFilter(st.id as any)}
+                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold shrink-0 border transition-all ${
+                                      storyStatusFilter === st.id
+                                        ? 'bg-slate-900 text-white border-slate-900'
+                                        : 'bg-white text-slate-500 border-slate-200 hover:border-slate-300'
+                                    }`}
+                                  >
+                                    {st.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {(() => {
+                          const filteredStories = stories.filter((story) => {
+                            const cat = story.category || 'Motivation';
+                            if (storyCategoryFilter !== 'All' && cat !== storyCategoryFilter) return false;
+                            const key = getStoryKey(story);
+                            const pct = storyReadIds.includes(key) ? 100 : (storyProgress[key] || 0);
+                            if (storyStatusFilter === 'completed' && pct < 100) return false;
+                            if (storyStatusFilter === 'in-progress' && (pct <= 0 || pct >= 100)) return false;
+                            if (storyStatusFilter === 'unread' && pct > 0) return false;
+                            return true;
+                          });
+
+                          if (filteredStories.length === 0) {
+                            return (
+                              <div className="py-10 px-4 text-center rounded-2xl bg-slate-50 border border-dashed border-slate-200 flex flex-col items-center gap-2">
+                                <BookOpen className="w-7 h-7 text-slate-300" />
+                                <p className="text-xs font-bold text-slate-600">No stories match this filter</p>
+                                <button
+                                  type="button"
+                                  onClick={() => { setStoryCategoryFilter('All'); setStoryStatusFilter('all'); }}
+                                  className="px-3.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-[11px] font-black hover:bg-emerald-100 transition-colors"
+                                >
+                                  Show All Stories
+                                </button>
+                              </div>
+                            );
+                          }
+
+                          return filteredStories.map((story) => {
+                          const idx = stories.indexOf(story);
+                          const storyKey = getStoryKey(story);
+                          const pct = storyReadIds.includes(storyKey) ? 100 : (storyProgress[storyKey] || 0);
+                          const isRead = pct >= 100;
+                          const isInProgress = pct > 0 && pct < 100;
                           const ytDuration = formatYoutubeDuration(story.content);
+                          const lengthLabel = getStoryLengthBadge(story.content);
+                          const catLabel = story.category || 'Motivation';
                           return (
                             <div
                               key={storyKey}
@@ -5465,7 +5626,7 @@ function App() {
                                 }}
                                 className="flex-1 min-w-0 flex items-start gap-3 text-left active:scale-[0.99]"
                               >
-                                {/* YouTube-style 16:9 Thumbnail */}
+                                {/* YouTube-style 16:9 Thumbnail with bottom progress bar */}
                                 <div className="relative w-36 sm:w-44 aspect-video rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-emerald-600 to-teal-700 flex items-center justify-center border border-slate-200/80">
                                   {story.imageUrl ? (
                                     <img
@@ -5483,9 +5644,17 @@ function App() {
                                   <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black tracking-wider shadow-xs">
                                     EP {idx + 1}
                                   </span>
-                                  <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
+                                  <span className="absolute bottom-2 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
                                     {ytDuration}
                                   </span>
+                                  {pct > 0 && (
+                                    <div className="absolute bottom-0 inset-x-0 h-1 bg-black/40">
+                                      <div
+                                        className={`h-full ${isRead ? 'bg-emerald-400' : 'bg-rose-500'}`}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  )}
                                 </div>
 
                                 {/* YouTube-style Right Info */}
@@ -5494,14 +5663,21 @@ function App() {
                                     {story.title}
                                   </h3>
                                   <p className="text-[11px] font-semibold text-slate-500 mt-1 truncate">
-                                    Episode {idx + 1} • {story.source === 'admin' ? "Editor's Pick" : 'AI Story'}
+                                    Episode {idx + 1} • {catLabel} • {lengthLabel}
                                   </p>
-                                  <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[10px] font-bold text-slate-400">
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px] font-bold text-slate-400">
                                     <span>{formatStoryDuration(story.content)}</span>
-                                    {story.date && <span>• {story.date}</span>}
-                                    {isRead && (
+                                    {isRead ? (
                                       <span className="inline-flex items-center gap-0.5 text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full">
-                                        <CheckCircle className="w-2.5 h-2.5" /> Read
+                                        <CheckCircle className="w-2.5 h-2.5" /> Completed
+                                      </span>
+                                    ) : isInProgress ? (
+                                      <span className="inline-flex items-center gap-0.5 text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full">
+                                        ▶ {pct}% · Resume
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded-full">
+                                        New
                                       </span>
                                     )}
                                   </div>
@@ -5520,7 +5696,8 @@ function App() {
                               )}
                             </div>
                           );
-                        })}
+                        });
+                        })()}
                         {storyHasMore && storyNextCursor !== null && (
                           <button
                             type="button"
@@ -7710,8 +7887,23 @@ function App() {
                       </div>
                     )}
                   </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] font-black text-slate-500 uppercase tracking-wider shrink-0">Category:</label>
+                    <select
+                      value={adminStoryForm.category}
+                      onChange={e => setAdminStoryForm({ ...adminStoryForm, category: e.target.value })}
+                      className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-emerald-500"
+                    >
+                      {STORY_CATEGORIES.filter(c => c !== 'All').map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                    <span className="text-[10px] font-bold text-slate-400 shrink-0">
+                      {adminStoryForm.content.trim().split(/\s+/).filter(Boolean).length} words ({getStoryLengthBadge(adminStoryForm.content)})
+                    </span>
+                  </div>
                   <textarea
-                    placeholder="Write short English story..."
+                    placeholder="Write short or long English story (up to 12,000 characters)..."
                     className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 h-32 text-sm"
                     value={adminStoryForm.content}
                     onChange={e => setAdminStoryForm({ ...adminStoryForm, content: e.target.value })}
