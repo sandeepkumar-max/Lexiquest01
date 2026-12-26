@@ -3,6 +3,7 @@ if (typeof window !== 'undefined') {
   console.log("LexiQuest JS Bundle Executing...");
   window.onerror = (msg, url, line, col, error) => {
     console.error(`CRITICAL JS ERROR: ${msg} \nAt: ${url}:${line}:${col} \nObject: ${JSON.stringify(error)}`);
+    recordAppError(`JS Error: ${msg} (${url}:${line}:${col})`, error?.stack);
   };
 }
 // -------------------------------------
@@ -31,6 +32,7 @@ import { GRAMMAR_RULES } from './lib/grammarRules';
 import { getServerUsage, requestLexiApi, type ServerUsage } from './lib/serverApi';
 import { useDebouncedValue } from './lib/useDebouncedValue';
 import { compressDataUrlToWebP } from './lib/imageUtils';
+import { setTelemetryUser, trackEvent, recordAppError } from './lib/telemetry';
 
 type Tab = 'learn' | 'test' | 'grammar' | 'dictionary' | 'ai-coach' | 'profile';
 
@@ -845,8 +847,17 @@ function App() {
     const updated = [...storyReadIds, storyKey];
     setStoryReadIds(updated);
     localStorage.setItem('storyReadIds_v1', JSON.stringify(updated));
+    if (user?.uid) {
+      FirebaseFirestore.setDocument({
+        reference: `users/${user.uid}`,
+        data: { storyReadIds: updated },
+        merge: true
+      }).catch(() => {});
+    }
     addXp(25);
     recordPractice();
+    trackEvent('story_completed', { story_id: storyKey });
+    maybePromptForRating(xp + 25, totalTestsTaken);
     setAlertMessage('Story completed! +25 XP earned.', 'success');
   };
 
@@ -1557,16 +1568,8 @@ function App() {
             localStorage.setItem('isPremium', 'false');
           }
 
-          // 3. Check for onboarding
-          if (!userData?.englishLevel || !userData?.displayName) {
-            setShowOnboarding(true);
-          } else {
-            setShowOnboarding(false);
-            setEnglishLevel(userData.englishLevel);
-            setDisplayName(userData.displayName);
-            localStorage.setItem('englishLevel', userData.englishLevel);
-            localStorage.setItem('userName', userData.displayName);
-          }
+          // 3. Restore profile, progress, level, streak & photo from Firestore
+          restoreUserProfileFromFirestore(result.user.uid, result.user, userData);
 
         }
       } catch (err: any) {
@@ -1608,8 +1611,15 @@ function App() {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
 
+    return () => {
+      if (typeof emergencyTimer !== 'undefined') clearTimeout(emergencyTimer);
+    };
+  }, []);
+
+  // Schedule passive learning notifications ONLY after user logs in & completes onboarding
+  useEffect(() => {
+    if (!user || showOnboarding || !Capacitor.isNativePlatform()) return;
     const scheduleDailyWords = async () => {
-      if (!Capacitor.isNativePlatform()) return;
       try {
         const permission = await LocalNotifications.requestPermissions();
         if (permission.display !== 'granted') return;
@@ -1634,11 +1644,7 @@ function App() {
       }
     };
     scheduleDailyWords();
-
-    return () => {
-      if (typeof emergencyTimer !== 'undefined') clearTimeout(emergencyTimer);
-    };
-  }, []);
+  }, [user?.uid, showOnboarding]);
 
   // Safe Splash Hiding
   useEffect(() => {
@@ -1654,6 +1660,106 @@ function App() {
       return () => clearTimeout(timer);
     }
   }, []);
+
+  const [rateModalOpen, setRateModalOpen] = useState(false);
+
+  const maybePromptForRating = (currentXp: number, testsCount: number) => {
+    try {
+      const status = localStorage.getItem('lexi_rating_status_v1');
+      if (status === 'rated' || status === 'never') return;
+      if (status && /^\d+$/.test(status)) {
+        const fiveDays = 5 * 24 * 60 * 60 * 1000;
+        if (Date.now() - Number(status) < fiveDays) return;
+      }
+      if (testsCount >= 2 || currentXp >= 100) {
+        setTimeout(() => setRateModalOpen(true), 900);
+      }
+    } catch {}
+  };
+
+  const restoreUserProfileFromFirestore = (uid: string, authUser: any, userData: any) => {
+    setTelemetryUser(uid);
+    const prevUid = localStorage.getItem('activeUserUid');
+    const isSameDeviceUser = prevUid === uid;
+    localStorage.setItem('activeUserUid', uid);
+
+    const resolvedName = String(userData?.displayName || userData?.name || authUser?.displayName || '').trim();
+    const hasExistingProgress = (typeof userData?.xp === 'number' && userData.xp > 0) || (typeof userData?.level === 'number' && userData.level > 1);
+    const resolvedEnglishLevel = String(userData?.englishLevel || (hasExistingProgress ? 'Intermediate' : '')).trim();
+
+    if (!resolvedEnglishLevel || !resolvedName) {
+      setShowOnboarding(true);
+    } else {
+      setShowOnboarding(false);
+      setEnglishLevel(resolvedEnglishLevel);
+      setDisplayName(resolvedName);
+      localStorage.setItem('englishLevel', resolvedEnglishLevel);
+      localStorage.setItem('userName', resolvedName);
+    }
+
+    const cloudXp = typeof userData?.xp === 'number' && Number.isFinite(userData.xp) ? Math.max(0, userData.xp) : 0;
+    const localXp = isSameDeviceUser ? parseInt(localStorage.getItem('xp') || '0') || 0 : 0;
+    const finalXp = Math.max(cloudXp, localXp);
+    setXp(finalXp);
+    localStorage.setItem('xp', String(finalXp));
+
+    const cloudLevel = typeof userData?.level === 'number' && Number.isFinite(userData.level) ? Math.max(1, userData.level) : 1;
+    const localLevel = isSameDeviceUser ? parseInt(localStorage.getItem('level') || '1') || 1 : 1;
+    const finalLevel = Math.max(cloudLevel, localLevel);
+    setLevel(finalLevel);
+    localStorage.setItem('level', String(finalLevel));
+
+    const cloudStreak = typeof userData?.streakDays === 'number' ? Math.max(0, userData.streakDays) : (typeof userData?.streak === 'number' ? Math.max(0, userData.streak) : 0);
+    const localStreak = isSameDeviceUser ? parseInt(localStorage.getItem('streak') || '0') || 0 : 0;
+    const finalStreak = Math.max(cloudStreak, localStreak);
+    setStreak(finalStreak);
+    localStorage.setItem('streak', String(finalStreak));
+
+    const cloudPhoto = typeof userData?.photoURL === 'string' ? userData.photoURL : '';
+    if (cloudPhoto) {
+      setProfileImage(cloudPhoto);
+      localStorage.setItem('profileImage', cloudPhoto);
+    } else if (!isSameDeviceUser) {
+      setProfileImage('');
+      localStorage.removeItem('profileImage');
+    }
+
+    if (typeof userData?.leagueTier === 'number') {
+      const tier = clampTier(userData.leagueTier);
+      setLeagueTier(tier);
+      localStorage.setItem('leagueTier', String(tier));
+    }
+    if (typeof userData?.leaguePoints === 'number') {
+      const pts = clampLeaguePoints(userData.leaguePoints);
+      setLeaguePoints(pts);
+      localStorage.setItem('leaguePoints', String(pts));
+    }
+
+    if (Array.isArray(userData?.xpHistory) && userData.xpHistory.length === 7) {
+      setXpHistory(userData.xpHistory);
+      localStorage.setItem('xpHistory', JSON.stringify(userData.xpHistory));
+    } else if (!isSameDeviceUser) {
+      const emptyHist = [0, 0, 0, 0, 0, 0, 0];
+      setXpHistory(emptyHist);
+      localStorage.setItem('xpHistory', JSON.stringify(emptyHist));
+    }
+
+    if (Array.isArray(userData?.learnedGrammarRules)) {
+      setLearnedRules(userData.learnedGrammarRules);
+      localStorage.setItem('learnedGrammarRules', JSON.stringify(userData.learnedGrammarRules));
+    } else if (!isSameDeviceUser) {
+      setLearnedRules([]);
+      localStorage.removeItem('learnedGrammarRules');
+    }
+
+    if (Array.isArray(userData?.storyReadIds)) {
+      setStoryReadIds(userData.storyReadIds);
+      localStorage.setItem('storyReadIds_v1', JSON.stringify(userData.storyReadIds));
+    } else if (!isSameDeviceUser) {
+      setStoryReadIds([]);
+      localStorage.removeItem('storyReadIds_v1');
+    }
+  };
 
   useEffect(() => {
     const listener = FirebaseAuthentication.addListener('authStateChange', async (result) => {
@@ -1673,16 +1779,8 @@ function App() {
               localStorage.setItem('isPremium', 'false');
             }
 
-            // Check for onboarding
-            if (!userData?.englishLevel || !userData?.displayName) {
-              setShowOnboarding(true);
-            } else {
-              setShowOnboarding(false);
-              setEnglishLevel(userData.englishLevel);
-              setDisplayName(userData.displayName);
-              localStorage.setItem('englishLevel', userData.englishLevel);
-              localStorage.setItem('userName', userData.displayName);
-            }
+            // Restore profile, progress, level, streak & photo from Firestore
+            restoreUserProfileFromFirestore(result.user.uid, result.user, userData);
         } catch (err) {
           console.error('Auth state change error:', err);
         } finally {
@@ -1703,6 +1801,7 @@ function App() {
 
   const [needsUpdate, setNeedsUpdate] = useState(false);
   const [currentVersion, setCurrentVersion] = useState('1.6.2');
+  const [currentBuildCode, setCurrentBuildCode] = useState<number>(0);
   const [requiredVersion, setRequiredVersion] = useState<string | null>(null);
 
   const compareVersion = (a: string, b: string): number => {
@@ -1717,21 +1816,29 @@ function App() {
     return 0;
   };
 
-  // Mandatory Update Check
+  // Mandatory Update Check (checks both versionCode and versionName on launch & resume)
   useEffect(() => {
     const checkUpdate = async () => {
       if (!Capacitor.isNativePlatform()) return;
       try {
         const info = await CapApp.getInfo();
         const current = info.version || '1.6.2';
+        const buildNum = Number(info.build || 0);
         setCurrentVersion(current);
+        if (Number.isFinite(buildNum) && buildNum > 0) setCurrentBuildCode(buildNum);
         const { snapshot } = await FirebaseFirestore.getDocument({ reference: 'app_config/version' });
         if (snapshot && snapshot.data) {
           const data = snapshot.data as any;
           const latest = data.latest;
           const minimumVersion = data.minimumVersion;
+          const minCode = Number(data.minimumVersionCode || 0);
+          const latestCode = Number(data.latestVersionCode || 0);
           let required: string | null = null;
-          if (minimumVersion && compareVersion(current, minimumVersion) < 0) {
+          if (buildNum > 0 && minCode > 0 && buildNum < minCode) {
+            required = minimumVersion || latest || `Build ${minCode}`;
+          } else if (buildNum > 0 && latestCode > 0 && buildNum < latestCode) {
+            required = latest || `Build ${latestCode}`;
+          } else if (minimumVersion && compareVersion(current, minimumVersion) < 0) {
             required = minimumVersion;
           } else if (latest && compareVersion(latest, current) > 0) {
             required = latest;
@@ -1739,6 +1846,8 @@ function App() {
           if (required) {
             setRequiredVersion(required);
             setNeedsUpdate(true);
+          } else {
+            setNeedsUpdate(false);
           }
         }
       } catch (e) {
@@ -1746,6 +1855,12 @@ function App() {
       }
     };
     checkUpdate();
+    const resumeSub = Capacitor.isNativePlatform()
+      ? CapApp.addListener('appStateChange', ({ isActive }) => { if (isActive) checkUpdate(); })
+      : null;
+    return () => {
+      resumeSub?.then(h => h.remove()).catch(() => {});
+    };
   }, []);
 
   // Network Status Listener
@@ -1961,6 +2076,21 @@ function App() {
           await Purchases.logOut().catch(e => console.error("RC Logout fail:", e));
         }
         await FirebaseAuthentication.signOut();
+        const keysToClear = [
+          'xp', 'level', 'streak', 'xpHistory', 'profileImage', 'userName',
+          'englishLevel', 'leagueTier', 'leaguePoints', 'learnedGrammarRules',
+          'storyReadIds_v1', 'activeUserUid', 'isPremium', 'isAdmin', 'userEmail'
+        ];
+        keysToClear.forEach(k => localStorage.removeItem(k));
+        setXp(0);
+        setLevel(1);
+        setStreak(0);
+        setProfileImage('');
+        setDisplayName('Adventurer');
+        setXpHistory([0, 0, 0, 0, 0, 0, 0]);
+        setLearnedRules([]);
+        setStoryReadIds([]);
+        setSavedWords([]);
       } catch (err) {
         console.error('Sign out error', err);
       }
@@ -2152,6 +2282,7 @@ function App() {
     // Sync XP to Firestore for Leaderboard (use callback values to avoid stale closure)
     const currentXp = parseInt(localStorage.getItem('xp') || '0') + amount;
     const currentLevel = parseInt(localStorage.getItem('level') || '1');
+    const syncedHistory = safeParseJSON('xpHistory', [0, 0, 0, 0, 0, 0, 0]);
     if (user?.uid) {
       FirebaseFirestore.setDocument({
         reference: 'users/' + user.uid,
@@ -2159,6 +2290,8 @@ function App() {
           xp: currentXp,
           level: currentLevel,
           name: displayName || user.displayName || 'Explorer',
+          displayName: displayName || user.displayName || 'Explorer',
+          xpHistory: Array.isArray(syncedHistory) && syncedHistory.length === 7 ? syncedHistory : [0, 0, 0, 0, 0, 0, 0],
           leagueTier: clampTier(parseInt(localStorage.getItem('leagueTier') || '0')),
           leaguePoints: clampLeaguePoints(parseInt(localStorage.getItem('leaguePoints') || '0')),
           streakDays: parseInt(localStorage.getItem('streak') || '0'),
@@ -3072,6 +3205,8 @@ function App() {
 
       addXp(50); // Reward for completing a test
       updateMission('test-2', 1);
+      trackEvent('quiz_completed', { score: Math.round(score), words: testWords.length });
+      maybePromptForRating(xp + 50, totalTestsTaken + 1);
     }
   }, [testState]);
 
@@ -3194,6 +3329,7 @@ function App() {
       );
       setDictResult(entry);
       updateMission('dict-3', 1);
+      trackEvent('dictionary_search', { word: query });
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
       if (err.code === 'DICTIONARY_LIMIT_REACHED') {
@@ -3989,7 +4125,7 @@ function App() {
         <div className="flex items-center gap-3 mb-8 px-4 py-2 bg-white rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex flex-col items-center">
             <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Current</span>
-            <span className="text-sm font-black text-slate-900">v{currentVersion}</span>
+            <span className="text-sm font-black text-slate-900">v{currentVersion}{currentBuildCode > 0 ? ` (${currentBuildCode})` : ''}</span>
           </div>
           <div className="flex-1 h-px bg-slate-200 relative">
             <div className="absolute right-0 top-1/2 -translate-y-1/2 w-2 h-2 bg-indigo-500 rounded-full" />
@@ -4027,8 +4163,24 @@ function App() {
     );
   }
 
+  const handleAuthSuccess = async (authUser: any) => {
+    setUser(authUser);
+    if (!authUser?.uid) return;
+    trackEvent('login', { method: authUser.providerId || 'firebase' });
+    setAuthLoading(true);
+    try {
+      const userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + authUser.uid });
+      const userData = userDoc.snapshot?.data as any;
+      restoreUserProfileFromFirestore(authUser.uid, authUser, userData);
+    } catch (err) {
+      console.error('Auth success restore error:', err);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   if (!user) {
-    return <Auth onSuccess={(u) => setUser(u)} />;
+    return <Auth onSuccess={handleAuthSuccess} />;
   }
 
   if (showOnboarding) {
@@ -4856,6 +5008,13 @@ function App() {
                           const newLearned = [...learnedRules, rule.id];
                           setLearnedRules(newLearned);
                           localStorage.setItem('learnedGrammarRules', JSON.stringify(newLearned));
+                          if (user?.uid) {
+                            FirebaseFirestore.setDocument({
+                              reference: `users/${user.uid}`,
+                              data: { learnedGrammarRules: newLearned },
+                              merge: true
+                            }).catch(() => {});
+                          }
                           addXp(15);
                           setAlertMessage("Mastery Gained! +15 XP ✨");
                         }}
@@ -7659,6 +7818,69 @@ function App() {
               isSpeaking={isLexiSpeaking}
               lastMessage={aiChat.filter(m => m.role === 'model').slice(-1)[0]?.content}
             />
+          )}
+        </AnimatePresence>
+
+        {/* Smart Play Store Rating Modal */}
+        <AnimatePresence>
+          {rateModalOpen && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[95] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-5"
+            >
+              <motion.div
+                initial={{ scale: 0.94, y: 12 }}
+                animate={{ scale: 1, y: 0 }}
+                exit={{ scale: 0.94, y: 12 }}
+                className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl border border-slate-100 text-center"
+              >
+                <div className="w-14 h-14 mx-auto mb-3 rounded-2xl bg-amber-50 text-amber-500 flex items-center justify-center">
+                  <Star className="w-7 h-7 fill-amber-400 text-amber-500" />
+                </div>
+                <h3 className="text-lg font-black text-slate-900">Enjoying LexiQuest?</h3>
+                <p className="text-xs font-medium text-slate-500 mt-1.5 leading-relaxed">
+                  Aapka 5-star review humein app ko aur behtar banane me madad karta hai!
+                </p>
+                <div className="mt-5 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.setItem('lexi_rating_status_v1', 'rated');
+                      setRateModalOpen(false);
+                      trackEvent('rate_prompt_accepted');
+                      window.open('https://play.google.com/store/apps/details?id=com.lexiquest.app', Capacitor.isNativePlatform() ? '_system' : '_blank');
+                    }}
+                    className="w-full py-3 rounded-2xl bg-indigo-600 text-white text-xs font-black uppercase tracking-wider shadow-lg shadow-indigo-200 hover:bg-indigo-700 active:scale-95 transition-all"
+                  >
+                    Rate 5★ on Play Store
+                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem('lexi_rating_status_v1', String(Date.now()));
+                        setRateModalOpen(false);
+                      }}
+                      className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200 transition-colors"
+                    >
+                      Maybe Later
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem('lexi_rating_status_v1', 'never');
+                        setRateModalOpen(false);
+                      }}
+                      className="flex-1 py-2.5 rounded-xl bg-slate-50 text-slate-400 text-xs font-bold hover:bg-slate-100 transition-colors"
+                    >
+                      No Thanks
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            </motion.div>
           )}
         </AnimatePresence>
 
