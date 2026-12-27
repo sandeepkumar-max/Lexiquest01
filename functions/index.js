@@ -3,6 +3,7 @@ const { defineSecret, defineString } = require('firebase-functions/params');
 const { setGlobalOptions, logger } = require('firebase-functions');
 const admin = require('firebase-admin');
 const crypto = require('node:crypto');
+const { createStoryLibraryHandler } = require('./storyLibrary');
 
 admin.initializeApp();
 setGlobalOptions({ region: 'asia-south1', maxInstances: 20, timeoutSeconds: 20, memory: '256MiB' });
@@ -543,3 +544,18 @@ exports.dailyStory = handler(async (req, res) => {
   invalidateCachePrefix('story:');
   return res.json({ story });
 }, { secrets: [GEMINI_API_KEY], rateLimit: { max: 40, windowMs: 60_000 } });
+
+exports.storyLibrary = handler(
+  createStoryLibraryHandler({
+    db,
+    requireUser,
+    isAdminUser,
+    enforceRateLimit,
+    getCache,
+    setCache,
+    invalidateCachePrefix,
+    assertSafeDocId,
+    httpError,
+  }),
+  { rateLimit: { max: 120, windowMs: 60_000 } }
+);

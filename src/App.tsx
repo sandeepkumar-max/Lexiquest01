@@ -33,6 +33,8 @@ import { getServerUsage, requestLexiApi, type ServerUsage } from './lib/serverAp
 import { useDebouncedValue } from './lib/useDebouncedValue';
 import { compressDataUrlToWebP } from './lib/imageUtils';
 import { setTelemetryUser, trackEvent, recordAppError } from './lib/telemetry';
+import { StoryLibraryView } from './components/story-library/StoryLibraryView';
+import { AdminStoryLibraryModal } from './components/story-library/AdminStoryLibraryModal';
 
 type Tab = 'learn' | 'test' | 'grammar' | 'dictionary' | 'ai-coach' | 'profile';
 
@@ -1159,6 +1161,8 @@ function App() {
   const [deleteInput, setDeleteInput] = useState('');
   const [dailyWordsModalOpen, setDailyWordsModalOpen] = useState(false);
   const [adminAddModalOpen, setAdminAddModalOpen] = useState(false);
+  const [adminStoryCmsOpen, setAdminStoryCmsOpen] = useState(false);
+  const [storyLibraryRefreshKey, setStoryLibraryRefreshKey] = useState(0);
   const [isBulkMode, setIsBulkMode] = useState(false);
   const [bulkInput, setBulkInput] = useState('');
   const [newWordData, setNewWordData] = useState({ word: '', meaning: '', example: '', category: 'All' });
@@ -1737,9 +1741,31 @@ function App() {
     const isSameDeviceUser = prevUid === uid;
     localStorage.setItem('activeUserUid', uid);
 
-    const resolvedName = String(userData?.displayName || userData?.name || authUser?.displayName || '').trim();
-    const hasExistingProgress = (typeof userData?.xp === 'number' && userData.xp > 0) || (typeof userData?.level === 'number' && userData.level > 1);
-    const resolvedEnglishLevel = String(userData?.englishLevel || (hasExistingProgress ? 'Intermediate' : '')).trim();
+    const resolvedName = String(
+      userData?.displayName ||
+      userData?.name ||
+      authUser?.displayName ||
+      (isSameDeviceUser ? localStorage.getItem('userName') : '') ||
+      (authUser?.email ? String(authUser.email).split('@')[0] : '')
+    ).trim();
+
+    const hasExistingAccount = Boolean(
+      (typeof userData?.xp === 'number' && userData.xp > 0) ||
+      (typeof userData?.level === 'number' && userData.level > 1) ||
+      (typeof userData?.streakDays === 'number' && userData.streakDays > 0) ||
+      (typeof userData?.streak === 'number' && userData.streak > 0) ||
+      userData?.onboardedAt ||
+      userData?.displayName ||
+      userData?.name ||
+      (Array.isArray(userData?.storyReadIds) && userData.storyReadIds.length > 0) ||
+      (Array.isArray(userData?.learnedGrammarRules) && userData.learnedGrammarRules.length > 0)
+    );
+
+    const resolvedEnglishLevel = String(
+      userData?.englishLevel ||
+      (isSameDeviceUser ? localStorage.getItem('englishLevel') : '') ||
+      (hasExistingAccount ? 'Intermediate' : '')
+    ).trim();
 
     if (!resolvedEnglishLevel || !resolvedName) {
       setShowOnboarding(true);
@@ -4231,7 +4257,11 @@ function App() {
     trackEvent('login', { method: authUser.providerId || 'firebase' });
     setAuthLoading(true);
     try {
-      const userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + authUser.uid });
+      let userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + authUser.uid });
+      if (!userDoc.snapshot?.data) {
+        await new Promise((r) => setTimeout(r, 350));
+        userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + authUser.uid });
+      }
       const userData = userDoc.snapshot?.data as any;
       restoreUserProfileFromFirestore(authUser.uid, authUser, userData);
     } catch (err) {
@@ -5094,45 +5124,62 @@ function App() {
           </div>
         )}
         {activeTab === 'test' && (
-          <div key="tab-test" className={`tab-transition flex-1 p-5 lg:p-8 relative transition-colors duration-500 bg-slate-50`}>
+          <div key="tab-test" className={`tab-transition flex-1 p-3 sm:p-5 lg:p-8 relative transition-colors duration-500 bg-slate-50`}>
             <div className="max-w-2xl mx-auto text-center">
               
-              {/* --- TEST HUB --- */}
+              {/* --- ARENA HUB: Ask user Test vs Story Library --- */}
               {!showClassicTest && !showDailyStory && (
-                <div className="animate-in fade-in zoom-in duration-500 pt-1">
+                <div className="animate-in fade-in zoom-in duration-500 pt-3">
                   <div className="relative inline-block mb-2">
-                    <div className="absolute inset-0 bg-amber-200/50 rounded-full blur-2xl" />
+                    <div className="absolute inset-0 bg-purple-200/50 rounded-full blur-2xl" />
                     <Trophy className="w-12 h-12 text-amber-500 relative z-10" />
                   </div>
-                  <h2 className="text-2xl font-black mb-1 tracking-tight text-slate-900">Training Center</h2>
-                  <p className="text-slate-500 mb-5 max-w-[280px] mx-auto text-xs font-medium">
-                    Choose your practice mode. Master vocabulary with tests or read today&apos;s AI story.
+                  <h2 className="text-2xl font-black mb-1 tracking-tight text-slate-900">Arena</h2>
+                  <p className="text-slate-500 mb-6 max-w-[300px] mx-auto text-xs font-medium">
+                    Aaj aap kya karna chahte hain? Spelling Test dein ya Story Library me padhein aur sunein.
                   </p>
-                  
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl mx-auto w-full">
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-xl mx-auto w-full">
                     <motion.button
                       whileHover={{ scale: 1.02, y: -2 }}
                       whileTap={{ scale: 0.98 }}
                       onClick={() => setShowClassicTest(true)}
-                      className="w-full py-4 bg-gradient-to-br from-indigo-600 to-purple-700 text-white rounded-2xl shadow-lg shadow-indigo-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
+                      className="w-full py-5 bg-gradient-to-br from-indigo-600 to-purple-700 text-white rounded-2xl shadow-lg shadow-indigo-200 flex flex-col items-center justify-center gap-1"
                     >
-                      <span className="flex items-center gap-2 text-base font-black"><GraduationCap className="w-4 h-4" /> Spelling Test</span>
-                      <span className="text-[9px] font-bold text-indigo-100 uppercase tracking-[0.2em]">Classic Mastery Mode</span>
+                      <span className="flex items-center gap-2 text-base font-black"><GraduationCap className="w-5 h-5" /> Spelling Test</span>
+                      <span className="text-[10px] font-bold text-indigo-100 uppercase tracking-[0.18em]">Classic Mastery Mode</span>
                     </motion.button>
 
                     <motion.button
                       whileHover={{ scale: 1.02, y: -2 }}
                       whileTap={{ scale: 0.98 }}
-                      onClick={loadDailyStory}
-                      className="w-full py-4 bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl shadow-lg shadow-emerald-200 flex flex-col items-center justify-center gap-0.5 relative overflow-hidden group"
+                      onClick={() => setShowDailyStory(true)}
+                      className="w-full py-5 bg-gradient-to-br from-[#5B21B6] to-[#4338CA] text-white rounded-2xl shadow-lg shadow-purple-200 flex flex-col items-center justify-center gap-1"
                     >
-                      <span className="flex items-center gap-2 text-base font-black"><BookOpen className="w-4 h-4" /> Story Serial</span>
-                      <span className="text-[9px] font-bold text-emerald-100 uppercase tracking-[0.2em]">
-                        {stories.length} {stories.length === 1 ? 'Episode' : 'Episodes'} • Ready
-                      </span>
+                      <span className="flex items-center gap-2 text-base font-black"><BookOpen className="w-5 h-5" /> Story Library</span>
+                      <span className="text-[10px] font-bold text-purple-100 uppercase tracking-[0.18em]">Read • Listen • Learn</span>
                     </motion.button>
                   </div>
+
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminStoryCmsOpen(true)}
+                      className="mt-5 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-black"
+                    >
+                      Manage Story Library (CMS)
+                    </button>
+                  )}
                 </div>
+              )}
+
+              {/* --- STORY LIBRARY --- */}
+              {!showClassicTest && showDailyStory && (
+                <StoryLibraryView
+                  key={storyLibraryRefreshKey}
+                  isAdmin={isAdmin}
+                  onBackToArena={() => setShowDailyStory(false)}
+                />
               )}
 
               {/* --- CLASSIC SPELLING TEST --- */}
@@ -6526,6 +6573,13 @@ function App() {
                           <p className="mb-2 border-b border-slate-100 pb-1 text-slate-600 uppercase">Live Trace Log</p>
                           {errorLog.map((log, i) => <div key={i} className="mb-1">{log}</div>)}
                        </div>
+                       <button
+                         type="button"
+                         onClick={() => setAdminStoryCmsOpen(true)}
+                         className="w-full py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 text-white text-xs font-black shadow-sm hover:opacity-95"
+                       >
+                         Open Story Library CMS
+                       </button>
                     </div>
                   </details>
                 </div>
@@ -7995,6 +8049,12 @@ function App() {
             </div>
           </div>
         )}
+
+        <AdminStoryLibraryModal
+          open={adminStoryCmsOpen}
+          onClose={() => setAdminStoryCmsOpen(false)}
+          onSaved={() => setStoryLibraryRefreshKey((k) => k + 1)}
+        />
 
         <AnimatePresence>
           {isOnCall && (

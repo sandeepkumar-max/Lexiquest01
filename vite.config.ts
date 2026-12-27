@@ -52,6 +52,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: null,
         manifest: {
           name: 'LexiQuest Vocabulary Builder',
           short_name: 'LexiQuest',
