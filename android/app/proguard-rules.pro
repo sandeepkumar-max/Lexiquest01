@@ -15,18 +15,21 @@
 -dontwarn com.facebook.login.LoginManager
 -dontwarn com.facebook.login.widget.LoginButton
 
+# Capacitor WebView JS bridge & plugins
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod <methods>;
+}
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Firebase (Crashlytics / Firestore / Auth)
+-keepattributes SourceFile,LineNumberTable
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# RevenueCat
+-keep class com.revenuecat.purchases.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Google AdMob (Mobile Ads SDK)
+-keep class com.google.android.gms.ads.** { *; }

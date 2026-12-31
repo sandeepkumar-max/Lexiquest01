@@ -9,7 +9,6 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Sparkles,
   Sun,
   Type,
   Volume2,
@@ -23,7 +22,7 @@ import {
   normalizeWord,
   prewarmStoryHindiMeanings,
 } from '../../lib/instantHindiLookup';
-import { getBestNativeVoiceOption, getBestWebVoice } from '../../lib/naturalTts';
+import { getBestNativeVoiceOption, getBestWebVoice, getCachedNativeVoiceOption } from '../../lib/naturalTts';
 import type { StoryContentType, StoryWordMeaning } from '../../types/storyLibrary';
 
 interface StoryReaderViewProps {
@@ -34,6 +33,7 @@ interface StoryReaderViewProps {
   partLabel?: string;
   title: string;
   subtitle?: string;
+  coverImage?: string;
   content: string;
   hindiSummary?: string;
   words?: StoryWordMeaning[];
@@ -60,6 +60,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
   partLabel,
   title,
   subtitle,
+  coverImage,
   content,
   hindiSummary,
   words = [],
@@ -96,6 +97,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
     word: string;
     meaning: string;
     wordIdx: number;
+    paragraphIdx: number;
     loading?: boolean;
   } | null>(null);
 
@@ -105,7 +107,8 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
   const [speechRate, setSpeechRate] = useState<number>(1.0);
   const playSessionRef = useRef(0);
   const wordTimerRef = useRef<number | null>(null);
-  const activeWordElRef = useRef<HTMLButtonElement | null>(null);
+  const ttsStatusRef = useRef(ttsStatus);
+  ttsStatusRef.current = ttsStatus;
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -174,6 +177,12 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
     stopTts(true);
     setSelectedPopup(null);
     prewarmStoryHindiMeanings(flatWords, words).catch(() => {});
+    // Pre-warm TTS voice list so playback starts immediately on tap
+    if (Capacitor.isNativePlatform()) {
+      getBestNativeVoiceOption().catch(() => {});
+    } else if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.getVoices();
+    }
   }, [partId, initialPercentage, isCompleted, stopTts, flatWords, words]);
 
   // Restore scroll position
@@ -186,19 +195,23 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
     return () => window.clearTimeout(t);
   }, [partId, initialPosition]);
 
-  // Auto-scroll active highlighted word into view smoothly
-  useEffect(() => {
-    if (ttsStatus === 'playing' && activeWordElRef.current) {
-      activeWordElRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [highlightIdx, ttsStatus]);
-
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       stopTts(true);
     };
   }, [stopTts]);
+
+  useEffect(() => {
+    const handleHardwareBack = (e: Event) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      stopTts(true);
+      onBack();
+    };
+    window.addEventListener('lexi:hardware-back', handleHardwareBack);
+    return () => window.removeEventListener('lexi:hardware-back', handleHardwareBack);
+  }, [stopTts, onBack]);
 
   const playFromIndex = async (startIdx: number, rateOverride?: number) => {
     if (flatWords.length === 0) return;
@@ -208,55 +221,18 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
     playSessionRef.current += 1;
     const sessionId = playSessionRef.current;
     clearTimers();
-    stopNativeAndWebTts();
+    if (ttsStatusRef.current !== 'idle') {
+      stopNativeAndWebTts();
+    } else if (!Capacitor.isNativePlatform() && typeof window !== 'undefined' && window.speechSynthesis) {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+    }
 
     setTtsStatus('playing');
     setHighlightIdx(safeStart);
 
-    if (!Capacitor.isNativePlatform()) {
-      if (typeof window === 'undefined' || !window.speechSynthesis) {
-        setTtsStatus('idle');
-        setHighlightIdx(-1);
-        return;
-      }
-      const remainingWords = flatWords.slice(safeStart);
-      const remainingText = remainingWords.join(' ');
-      let pos = 0;
-      const offsets = remainingWords.map((w) => {
-        const start = pos;
-        pos += w.length + 1;
-        return start;
-      });
-      const utterance = new SpeechSynthesisUtterance(remainingText);
-      const bestWebVoice = getBestWebVoice();
-      if (bestWebVoice) utterance.voice = bestWebVoice;
-      utterance.lang = bestWebVoice?.lang || 'en-US';
-      utterance.rate = Math.max(0.75, Math.min(1.15, activeRate * 0.95));
-      utterance.pitch = 1.0;
-      utterance.onboundary = (event) => {
-        if (playSessionRef.current !== sessionId) return;
-        const charIdx = event.charIndex ?? 0;
-        let localIdx = 0;
-        for (let i = 0; i < offsets.length; i++) {
-          if (offsets[i] <= charIdx) localIdx = i;
-          else break;
-        }
-        setHighlightIdx(safeStart + localIdx);
-      };
-      utterance.onend = () => {
-        if (playSessionRef.current !== sessionId) return;
-        setTtsStatus('idle');
-        setHighlightIdx(-1);
-      };
-      utterance.onerror = () => {
-        if (playSessionRef.current !== sessionId) return;
-        setTtsStatus('idle');
-      };
-      window.speechSynthesis.speak(utterance);
-      return;
-    }
-
-    // Native Android/iOS: sentence-chunked TTS with self-calibrating word highlighter
+    // Build sentence chunks so both web and native TTS start immediately on the first sentence
     const chunks: { start: number; words: string[] }[] = [];
     let cursor = safeStart;
     while (cursor < flatWords.length) {
@@ -273,7 +249,61 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
       chunks.push({ start: chunkStart, words: chunkWords });
     }
 
-    const nativeVoice = await getBestNativeVoiceOption();
+    if (!Capacitor.isNativePlatform()) {
+      if (typeof window === 'undefined' || !window.speechSynthesis) {
+        setTtsStatus('idle');
+        setHighlightIdx(-1);
+        return;
+      }
+      const bestWebVoice = getBestWebVoice();
+      const rate = Math.max(0.75, Math.min(1.15, activeRate * 0.95));
+
+      const speakChunk = (chunkIdx: number) => {
+        if (playSessionRef.current !== sessionId) return;
+        if (chunkIdx >= chunks.length) {
+          setTtsStatus('idle');
+          setHighlightIdx(-1);
+          return;
+        }
+        const chunk = chunks[chunkIdx];
+        const text = chunk.words.join(' ');
+        let pos = 0;
+        const offsets = chunk.words.map((w) => {
+          const start = pos;
+          pos += w.length + 1;
+          return start;
+        });
+        const utterance = new SpeechSynthesisUtterance(text);
+        if (bestWebVoice) utterance.voice = bestWebVoice;
+        utterance.lang = bestWebVoice?.lang || 'en-US';
+        utterance.rate = rate;
+        utterance.pitch = 1.0;
+        utterance.onboundary = (event) => {
+          if (playSessionRef.current !== sessionId) return;
+          const charIdx = event.charIndex ?? 0;
+          let localIdx = 0;
+          for (let i = 0; i < offsets.length; i++) {
+            if (offsets[i] <= charIdx) localIdx = i;
+            else break;
+          }
+          setHighlightIdx(chunk.start + localIdx);
+        };
+        utterance.onend = () => {
+          if (playSessionRef.current !== sessionId) return;
+          speakChunk(chunkIdx + 1);
+        };
+        utterance.onerror = () => {
+          if (playSessionRef.current !== sessionId) return;
+          setTtsStatus('idle');
+        };
+        window.speechSynthesis.speak(utterance);
+      };
+
+      speakChunk(0);
+      return;
+    }
+
+    const nativeVoice = getCachedNativeVoiceOption() || (await getBestNativeVoiceOption());
     const naturalRate = Math.max(0.75, Math.min(1.15, activeRate * 0.95));
     let msPerUnit = 260 / naturalRate;
     for (const chunk of chunks) {
@@ -337,9 +367,15 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
     }
   };
 
-  const handleWordClick = async (rawToken: string, wordIdx: number) => {
+  const handleWordClick = async (rawToken: string, wordIdx: number, paragraphIdx: number) => {
     const clean = normalizeWord(rawToken);
     if (!clean) return;
+
+    // Toggle off if tapping the same word again
+    if (selectedPopup && selectedPopup.wordIdx === wordIdx) {
+      setSelectedPopup(null);
+      return;
+    }
 
     // Move visual highlight cursor if not actively playing
     if (ttsStatus !== 'playing') {
@@ -353,6 +389,7 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
         word: clean,
         meaning: instant.meaning,
         wordIdx,
+        paragraphIdx,
         loading: false,
       });
       return;
@@ -363,12 +400,13 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
       word: clean,
       meaning: 'Loading...',
       wordIdx,
+      paragraphIdx,
       loading: true,
     });
 
     const fetched = await fetchFreeHindiMeaning(clean);
     setSelectedPopup((prev) =>
-      prev && prev.word === clean
+      prev && prev.word === clean && prev.wordIdx === wordIdx
         ? {
             ...prev,
             meaning: fetched || 'Meaning unavailable offline.',
@@ -631,57 +669,111 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-5 sm:px-8 py-6 max-w-2xl w-full mx-auto space-y-5 pb-28"
+        className="flex-1 overflow-y-auto px-5 sm:px-8 py-5 max-w-2xl w-full mx-auto space-y-5 pb-12"
       >
+        {coverImage && (
+          <div className="rounded-2xl overflow-hidden border border-slate-200/70 shadow-sm bg-slate-100">
+            <img
+              src={coverImage}
+              alt={title}
+              className="w-full h-44 sm:h-56 object-cover"
+            />
+          </div>
+        )}
+
         <div>
           {subtitle && <p className="text-xs font-bold text-indigo-500 mb-1">{subtitle}</p>}
           <h1 className="text-2xl sm:text-3xl font-black tracking-tight">{title}</h1>
         </div>
 
-        <div
-          className={`p-3 rounded-2xl border text-xs flex items-center gap-2 ${
-            isDark
-              ? 'bg-indigo-950/40 border-indigo-800/60 text-indigo-200'
-              : 'bg-purple-50/80 border-purple-100 text-purple-800'
-          }`}
-        >
-          <Sparkles className="w-4 h-4 shrink-0" />
-          <span className="font-semibold">
-            Tap any word for instant Hindi meaning • Tap <b>Listen</b> for live word-by-word highlighter.
-          </span>
-        </div>
-
         {/* Interactive Word-by-Word Article */}
         <article style={{ fontSize: `${fontSize}px` }} className={`space-y-4 ${lineHeightClass}`}>
           {paragraphsWithTokens.map((tokens, pIdx) => (
-            <p key={pIdx} className="flex flex-wrap gap-x-1.5 gap-y-1">
-              {tokens.map((tok) => {
-                const isActive = tok.idx === highlightIdx;
-                const clean = normalizeWord(tok.text);
-                const isVocab = vocabSet.has(clean);
-                return (
-                  <button
-                    key={tok.idx}
-                    ref={isActive ? activeWordElRef : null}
-                    type="button"
-                    onClick={() => handleWordClick(tok.text, tok.idx)}
-                    className={`inline text-left rounded-md px-0.5 transition-all duration-100 ${
-                      isActive
-                        ? 'bg-amber-300 text-slate-950 font-black shadow-xs scale-[1.03]'
-                        : isVocab
-                          ? isDark
-                            ? 'bg-purple-900/50 text-purple-200 underline decoration-dotted underline-offset-4 hover:bg-purple-800'
-                            : 'bg-purple-100/90 text-purple-900 underline decoration-dotted underline-offset-4 hover:bg-purple-200'
-                          : isDark
-                            ? 'hover:bg-slate-800 active:bg-slate-700'
-                            : 'hover:bg-purple-50 active:bg-purple-100'
-                    }`}
-                  >
-                    {tok.text}
-                  </button>
-                );
-              })}
-            </p>
+            <div key={pIdx} className="space-y-2.5">
+              <p className="flex flex-wrap gap-x-1.5 gap-y-1">
+                {tokens.map((tok) => {
+                  const isActive = tok.idx === highlightIdx;
+                  const isSelected = selectedPopup?.wordIdx === tok.idx;
+                  const clean = normalizeWord(tok.text);
+                  const isVocab = vocabSet.has(clean);
+                  return (
+                    <button
+                      key={tok.idx}
+                      type="button"
+                      onClick={() => handleWordClick(tok.text, tok.idx, pIdx)}
+                      className={`inline text-left rounded-md px-0.5 transition-all duration-100 ${
+                        isActive
+                          ? 'bg-amber-300 text-slate-950 font-black shadow-xs scale-[1.03]'
+                          : isSelected
+                            ? isDark
+                              ? 'bg-purple-700 text-white font-bold'
+                              : 'bg-purple-200 text-purple-950 font-bold'
+                            : isVocab
+                              ? isDark
+                                ? 'bg-purple-900/50 text-purple-200 underline decoration-dotted underline-offset-4 hover:bg-purple-800'
+                                : 'bg-purple-100/90 text-purple-900 underline decoration-dotted underline-offset-4 hover:bg-purple-200'
+                              : isDark
+                                ? 'hover:bg-slate-800 active:bg-slate-700'
+                                : 'hover:bg-purple-50 active:bg-purple-100'
+                      }`}
+                    >
+                      {tok.text}
+                    </button>
+                  );
+                })}
+              </p>
+
+              {/* Inline Word Meaning Card directly below the tapped paragraph */}
+              {selectedPopup && selectedPopup.paragraphIdx === pIdx && (
+                <div
+                  className={`p-3 rounded-2xl border shadow-sm flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-1 duration-200 ${
+                    isDark
+                      ? 'bg-slate-900 border-purple-700 text-white'
+                      : 'bg-purple-50/80 border-purple-200 text-slate-900'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-black text-purple-600 capitalize">{selectedPopup.word}</span>
+                      <button
+                        type="button"
+                        onClick={() => speakSingleWord(selectedPopup.word)}
+                        className={`p-1 rounded-lg ${
+                          isDark ? 'bg-purple-900/60 text-purple-200 hover:bg-purple-800' : 'bg-white text-purple-700 hover:bg-purple-100'
+                        }`}
+                        title="Pronounce word"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-xs sm:text-sm font-bold mt-0.5 leading-snug">
+                      {selectedPopup.meaning}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => playFromIndex(selectedPopup.wordIdx)}
+                      className="px-2.5 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-[11px] font-black inline-flex items-center gap-1"
+                      title="Read aloud from this word"
+                    >
+                      <Play className="w-3 h-3" fill="currentColor" /> Read Here
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPopup(null)}
+                      className={`p-1.5 rounded-xl ${
+                        isDark ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' : 'bg-white text-slate-600 hover:bg-slate-100'
+                      }`}
+                      aria-label="Close"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           ))}
         </article>
 
@@ -770,55 +862,6 @@ export const StoryReaderView: React.FC<StoryReaderViewProps> = ({
           </div>
         </div>
       </div>
-
-      {/* Instant Floating Hindi Meaning Bar */}
-      {selectedPopup && (
-        <div className="fixed bottom-4 left-3 right-3 z-[90] max-w-xl mx-auto">
-          <div
-            className={`p-3.5 rounded-2xl border shadow-xl flex items-center justify-between gap-3 ${
-              isDark
-                ? 'bg-slate-900 border-purple-600 text-white'
-                : 'bg-white border-purple-300 text-slate-900'
-            }`}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-black text-purple-600 capitalize">{selectedPopup.word}</span>
-                <button
-                  type="button"
-                  onClick={() => speakSingleWord(selectedPopup.word)}
-                  className="p-1 rounded-lg bg-purple-50 text-purple-700 hover:bg-purple-100"
-                  title="Pronounce word"
-                >
-                  <Volume2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <p className="text-xs sm:text-sm font-bold mt-0.5 leading-snug">
-                {selectedPopup.meaning}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => playFromIndex(selectedPopup.wordIdx)}
-                className="px-2.5 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-[11px] font-black inline-flex items-center gap-1"
-                title="Read aloud from this word"
-              >
-                <Play className="w-3 h-3" fill="currentColor" /> Read Here
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedPopup(null)}
-                className="p-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

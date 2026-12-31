@@ -4,9 +4,15 @@ import { TextToSpeech } from '@capacitor-community/text-to-speech';
 const NATIVE_QUALITY_RE = /(natural|neural|enhanced|studio|premium|wavenet|network|local)/i;
 
 let cachedNativeVoices: any[] | null = null;
+let cachedBestNativeOption: { voiceIndex?: number; lang: string } | null = null;
+
+export function getCachedNativeVoiceOption(): { voiceIndex?: number; lang: string } | null {
+  return cachedBestNativeOption;
+}
 
 export async function getBestNativeVoiceOption(): Promise<{ voiceIndex?: number; lang: string }> {
   if (!Capacitor.isNativePlatform()) return { lang: 'en-US' };
+  if (cachedBestNativeOption) return cachedBestNativeOption;
   try {
     if (!cachedNativeVoices) {
       const res = await TextToSpeech.getSupportedVoices();
@@ -19,7 +25,8 @@ export async function getBestNativeVoiceOption(): Promise<{ voiceIndex?: number;
     if (savedUri) {
       const savedIdx = voices.findIndex((v) => v.voiceURI === savedUri);
       if (savedIdx !== -1) {
-        return { voiceIndex: savedIdx, lang: voices[savedIdx].lang || 'en-US' };
+        cachedBestNativeOption = { voiceIndex: savedIdx, lang: voices[savedIdx].lang || 'en-US' };
+        return cachedBestNativeOption;
       }
     }
 
@@ -38,10 +45,11 @@ export async function getBestNativeVoiceOption(): Promise<{ voiceIndex?: number;
 
     const best = [...pool].sort((a, b) => score(b) - score(a))[0];
     const idx = best ? voices.indexOf(best) : -1;
-    return {
+    cachedBestNativeOption = {
       voiceIndex: idx !== -1 ? idx : undefined,
       lang: best?.lang || 'en-US',
     };
+    return cachedBestNativeOption;
   } catch {
     return { lang: 'en-US' };
   }

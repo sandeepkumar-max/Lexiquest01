@@ -131,6 +131,16 @@ export const AudioStoryPlayer: React.FC<AudioStoryPlayerProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    const handleHardwareBack = (e: Event) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      onBack();
+    };
+    window.addEventListener('lexi:hardware-back', handleHardwareBack);
+    return () => window.removeEventListener('lexi:hardware-back', handleHardwareBack);
+  }, [onBack]);
+
   const persistProgress = (posSec: number, durSec: number, force = false) => {
     const now = Date.now();
     if (!force && now - lastSaveRef.current < 4000) return;

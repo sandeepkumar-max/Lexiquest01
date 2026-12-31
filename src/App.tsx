@@ -35,6 +35,11 @@ import { compressDataUrlToWebP } from './lib/imageUtils';
 import { setTelemetryUser, trackEvent, recordAppError } from './lib/telemetry';
 import { StoryLibraryView } from './components/story-library/StoryLibraryView';
 import { AdminStoryLibraryModal } from './components/story-library/AdminStoryLibraryModal';
+import {
+  clearUserStoryLibraryCache,
+  invalidateStoryLibraryCache,
+  prefetchStoryLibrary,
+} from './lib/storyLibraryCache';
 
 type Tab = 'learn' | 'test' | 'grammar' | 'dictionary' | 'ai-coach' | 'profile';
 
@@ -68,13 +73,29 @@ async function aiComplete(options: {
     .map(message => ({ role: message.role === 'model' ? 'assistant' : message.role, content: message.content }));
   const latest = [...conversation].reverse().find(message => message.role === 'user')?.content;
   if (!latest) throw new Error('AI prompt is empty');
-  const result = await requestLexiApi<{ content: string }>('ai', {
+  const payload = {
     text: latest,
     history: conversation.slice(-5, -1),
     instruction: system,
     maxTokens: options.maxTokens ?? (options.tier === 'fast' ? 120 : 180),
-  });
-  return result.content;
+  };
+  const callAi = () => requestLexiApi<{ content: string }>('ai', payload, { timeoutMs: 30_000 });
+  try {
+    const result = await callAi();
+    return result.content;
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const status = Number(err?.status || 0);
+    const isTemporaryServerError =
+      code === 'AI_UNAVAILABLE' ||
+      code === 'AI_EMPTY_RESPONSE' ||
+      (status >= 500 && status !== 504 && code !== 'AI_TIMEOUT' && code !== 'CLIENT_TIMEOUT');
+    if (isTemporaryServerError) {
+      const retryResult = await callAi();
+      return retryResult.content;
+    }
+    throw err;
+  }
 }
 
 const stripJsonFences = (raw: string) => raw.replace(/```json/gi, '').replace(/```/g, '').trim();
@@ -378,6 +399,8 @@ function App() {
 
   const [user, setUser] = useState<any>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
+  const profileHydratedUidRef = useRef<string | null>(null);
 
 
 
@@ -395,6 +418,7 @@ function App() {
     setEnglishLevel(data.level);
     localStorage.setItem('userName', data.name);
     localStorage.setItem('englishLevel', data.level);
+    profileHydratedUidRef.current = user.uid;
 
     // Wait briefly for Firestore write so it persists before any sign-out/restart, without hanging offline.
     try {
@@ -1368,6 +1392,7 @@ function App() {
     if (user) {
       fetchAiWords();
       prefetchStories();
+      prefetchStoryLibrary(user.uid);
 
       // Singleton Plugin Setup
       const initPlugins = async () => {
@@ -1406,8 +1431,23 @@ function App() {
       };
       initPlugins();
 
+      // Sync RevenueCat entitlement -> Firebase custom claim ("premium") and refresh ID token
+      const syncPremiumWithServer = async (markPendingOnFail = false) => {
+        try {
+          await requestLexiApi<{ premium: boolean }>('syncPremium', {});
+          await FirebaseAuthentication.getIdToken({ forceRefresh: true });
+          localStorage.removeItem('pendingPremiumSync');
+        } catch (err) {
+          if (markPendingOnFail) {
+            localStorage.setItem('pendingPremiumSync', '1');
+          }
+          console.warn('syncPremium failed:', err);
+        }
+      };
+
       // Check Subscription Status
       const checkStatus = async () => {
+        const hasPendingSync = localStorage.getItem('pendingPremiumSync') === '1';
         if (Capacitor.isNativePlatform()) {
           try {
             const info = await Purchases.getCustomerInfo();
@@ -1415,9 +1455,15 @@ function App() {
             const premiumActive = user.email === MASTER_ADMIN_EMAIL || !!customerInfo?.entitlements?.active['LexiQuest Premium'];
             setIsPremium(premiumActive);
             localStorage.setItem('isPremium', premiumActive ? 'true' : 'false');
+            if (hasPendingSync || premiumActive) {
+              await syncPremiumWithServer(hasPendingSync);
+            }
           } catch (e) {
             console.error("Status Check Error:", e);
+            if (hasPendingSync) await syncPremiumWithServer(true);
           }
+        } else if (hasPendingSync) {
+          await syncPremiumWithServer(true);
         }
       };
       checkStatus();
@@ -1736,6 +1782,7 @@ function App() {
   };
 
   const restoreUserProfileFromFirestore = (uid: string, authUser: any, userData: any) => {
+    setProfileLoadError(null);
     setTelemetryUser(uid);
     const prevUid = localStorage.getItem('activeUserUid');
     const isSameDeviceUser = prevUid === uid;
@@ -1847,6 +1894,7 @@ function App() {
       setStoryProgress({});
       localStorage.removeItem('storyProgress_v1');
     }
+    profileHydratedUidRef.current = uid;
   };
 
   useEffect(() => {
@@ -1854,27 +1902,22 @@ function App() {
       setUser(result.user);
       if (result.user) {
         setAuthLoading(true);
+        setProfileLoadError(null);
         try {
           const userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + result.user.uid });
           const userData = userDoc.snapshot?.data as any;
-          const isPremiumUser = userData?.premium === true;
-
-            if (isPremiumUser) {
-              setIsPremium(true);
-              localStorage.setItem('isPremium', 'true');
-            } else {
-              setIsPremium(false);
-              localStorage.setItem('isPremium', 'false');
-            }
-
-            // Restore profile, progress, level, streak & photo from Firestore
-            restoreUserProfileFromFirestore(result.user.uid, result.user, userData);
+          // Restore profile, progress, level, streak & photo from Firestore
+          restoreUserProfileFromFirestore(result.user.uid, result.user, userData);
         } catch (err) {
           console.error('Auth state change error:', err);
+          setShowOnboarding(false);
+          setProfileLoadError('Could not load your cloud profile. Please check your internet and retry.');
         } finally {
           setAuthLoading(false);
         }
       } else {
+        profileHydratedUidRef.current = null;
+        setProfileLoadError(null);
         setShowOnboarding(false);
         setIsPremium(false);
         localStorage.setItem('isPremium', 'false');
@@ -2167,9 +2210,14 @@ function App() {
         const keysToClear = [
           'xp', 'level', 'streak', 'xpHistory', 'profileImage', 'userName',
           'englishLevel', 'leagueTier', 'leaguePoints', 'learnedGrammarRules',
-          'storyReadIds_v1', 'activeUserUid', 'isPremium', 'isAdmin', 'userEmail'
+          'storyReadIds_v1', 'activeUserUid', 'isPremium', 'isAdmin', 'userEmail',
+          'pendingPremiumSync'
         ];
         keysToClear.forEach(k => localStorage.removeItem(k));
+        clearUserStoryLibraryCache();
+        profileHydratedUidRef.current = null;
+        setProfileLoadError(null);
+        setUser(null);
         setXp(0);
         setLevel(1);
         setStreak(0);
@@ -2246,6 +2294,14 @@ function App() {
             cancelButtonTitle: 'Stay'
           });
           if (value) setTestState('start');
+        } else if (activeTab === 'test' && showDailyStory) {
+          const ev = new CustomEvent('lexi:hardware-back', { cancelable: true });
+          const notHandled = window.dispatchEvent(ev);
+          if (notHandled) {
+            setShowDailyStory(false);
+          }
+        } else if (activeTab === 'test' && showClassicTest) {
+          setShowClassicTest(false);
         } else if (activeTab !== 'learn') {
           setActiveTab('learn');
         } else {
@@ -2268,7 +2324,7 @@ function App() {
     return () => {
       listenerPromise.then(l => l.remove());
     };
-  }, [subscriptionModalOpen, dailyWordsModalOpen, testState, activeTab]);
+  }, [subscriptionModalOpen, dailyWordsModalOpen, testState, activeTab, showDailyStory, showClassicTest]);
 
 
   useEffect(() => {
@@ -2559,7 +2615,7 @@ function App() {
 
   // League tier/points world rankings me dikhane ke liye Firestore me sync karo
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!user?.uid || profileHydratedUidRef.current !== user.uid) return;
     FirebaseFirestore.setDocument({
       reference: 'users/' + user.uid,
       data: { leagueTier, leaguePoints, streakDays: streak, xp, level },
@@ -3624,13 +3680,12 @@ function App() {
         setSubscriptionModalOpen(false);
         setAlertMessage("Premium active! Ab koi ads nahi. 🎉", 'success');
 
-        // Sync with Firestore
-        if (user?.uid) {
-          await FirebaseFirestore.setDocument({
-            reference: 'users/' + user.uid,
-            data: { premium: true },
-            merge: true
-          });
+        try {
+          await requestLexiApi<{ premium: boolean }>('syncPremium', {});
+          await FirebaseAuthentication.getIdToken({ forceRefresh: true });
+          localStorage.removeItem('pendingPremiumSync');
+        } catch {
+          localStorage.setItem('pendingPremiumSync', '1');
         }
       } else {
         setAlertMessage("Payment complete hua par entitlement active nahi mila. Restore try karein.", 'error');
@@ -3806,12 +3861,12 @@ function App() {
       if (customerInfo?.entitlements?.active['LexiQuest Premium']) {
         setIsPremium(true);
         localStorage.setItem('isPremium', 'true');
-        if (user?.uid) {
-          FirebaseFirestore.setDocument({
-            reference: 'users/' + user.uid,
-            data: { premium: true },
-            merge: true
-          }).catch(() => {});
+        try {
+          await requestLexiApi<{ premium: boolean }>('syncPremium', {});
+          await FirebaseAuthentication.getIdToken({ forceRefresh: true });
+          localStorage.removeItem('pendingPremiumSync');
+        } catch {
+          localStorage.setItem('pendingPremiumSync', '1');
         }
         setSubscriptionModalOpen(false);
         setAlertMessage("Purchase restore ho gaya! Ab ads nahi aayenge. ✨", 'success');
@@ -4120,11 +4175,20 @@ function App() {
       }
     } catch (err) {
       console.error(err);
+      const code = String((err as any)?.code || '');
+      const status = Number((err as any)?.status || 0);
       const reason = String((err as any)?.message || '');
-      const errorContent = reason.includes('limit')
+      const isLimit = code === 'AI_LIMIT_REACHED' || reason.includes('limit');
+      const isOffline = code === 'NETWORK_OFFLINE' || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      const isTimeout = code === 'AI_TIMEOUT' || code === 'CLIENT_TIMEOUT' || status === 504;
+      const errorContent = isLimit
         ? `Aaj ke ${FREE_DAILY_AI_MESSAGE_LIMIT} free AI messages khatam ho gaye (12:00 AM IST par reset honge). Unlimited AI Coach ke liye LexiQuest Premium lein!`
-        : "I couldn't reach my brain just now. Check your internet connection and send that again.";
-      if (reason.includes('limit')) {
+        : isOffline
+          ? "No internet connection. Please check your Wi-Fi or mobile data and send that again."
+          : isTimeout
+            ? "Lexi took too long to reply. Please try sending your message again."
+            : "Lexi is temporarily busy. Please try again in a moment.";
+      if (isLimit) {
         setSubscriptionModalOpen(true);
       }
       setAiChat(prev => {
@@ -4256,6 +4320,7 @@ function App() {
     if (!authUser?.uid) return;
     trackEvent('login', { method: authUser.providerId || 'firebase' });
     setAuthLoading(true);
+    setProfileLoadError(null);
     try {
       let userDoc = await FirebaseFirestore.getDocument({ reference: 'users/' + authUser.uid });
       if (!userDoc.snapshot?.data) {
@@ -4266,6 +4331,8 @@ function App() {
       restoreUserProfileFromFirestore(authUser.uid, authUser, userData);
     } catch (err) {
       console.error('Auth success restore error:', err);
+      setShowOnboarding(false);
+      setProfileLoadError('Could not load your cloud profile. Please check your internet and retry.');
     } finally {
       setAuthLoading(false);
     }
@@ -4273,6 +4340,33 @@ function App() {
 
   if (!user) {
     return <Auth onSuccess={handleAuthSuccess} />;
+  }
+
+  if (profileLoadError) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 max-w-sm w-full text-center space-y-4">
+          <h2 className="text-lg font-black text-slate-900">Could Not Load Profile</h2>
+          <p className="text-xs text-slate-500 font-medium">{profileLoadError}</p>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => handleAuthSuccess(user)}
+              className="w-full py-3 rounded-2xl bg-indigo-600 text-white text-xs font-black hover:bg-indigo-700"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full py-2.5 rounded-2xl bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (showOnboarding) {
@@ -5178,6 +5272,7 @@ function App() {
                 <StoryLibraryView
                   key={storyLibraryRefreshKey}
                   isAdmin={isAdmin}
+                  userId={user?.uid || 'default'}
                   onBackToArena={() => setShowDailyStory(false)}
                 />
               )}
@@ -5507,424 +5602,6 @@ function App() {
                       </button>
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* --- STORY SERIAL LIST & READER --- */}
-              {showDailyStory && (
-                <div className="animate-in fade-in slide-in-from-bottom-8 duration-500 w-full text-left">
-                  <div className="bg-white text-slate-900 rounded-3xl p-4 sm:p-5 shadow-sm border border-slate-200">
-                    <div className="flex items-center justify-between gap-2 mb-4">
-                      <button
-                        onClick={() => {
-                          stopStoryAudio(true);
-                          if (dailyStory) {
-                            setDailyStory(null);
-                            setShowStoryHindi(false);
-                          } else {
-                            setShowDailyStory(false);
-                          }
-                        }}
-                        className="flex items-center gap-1 text-slate-600 hover:text-slate-900 px-3 py-1.5 bg-slate-100 rounded-xl text-xs font-bold"
-                      >
-                        <ChevronLeft className="w-4 h-4" /> {dailyStory ? 'All Episodes' : 'Back'}
-                      </button>
-                      {dailyStory ? (
-                        <div className="flex items-center gap-2">
-                          {isAdmin && dailyStory.id && dailyStory.id !== 'fallback_1' && (
-                            <button
-                              type="button"
-                              onClick={() => startAdminEditStory(dailyStory)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-black uppercase tracking-wider hover:bg-indigo-100"
-                            >
-                              <Pencil className="w-3 h-3" /> Edit
-                            </button>
-                          )}
-                          <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            {dailyStory.source === 'admin' ? "Editor's Pick" : 'AI Story'}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          {stories.length} {stories.length === 1 ? 'Episode' : 'Episodes'}
-                        </span>
-                      )}
-                    </div>
-
-                    {!dailyStory ? (
-                      <div className="space-y-3">
-                        {(() => {
-                          const completedCount = stories.filter((s) => {
-                            const k = getStoryKey(s);
-                            return storyReadIds.includes(k) || (storyProgress[k] || 0) >= 100;
-                          }).length;
-                          const overallPct = stories.length > 0 ? Math.round((completedCount / stories.length) * 100) : 0;
-                          return (
-                            <div className="space-y-2.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <div>
-                                  <h2 className="text-lg font-black text-slate-900">Story Serial</h2>
-                                  <p className="text-xs font-medium text-slate-500">Tap any episode to watch, read & listen.</p>
-                                </div>
-                                <div className="text-right shrink-0">
-                                  <span className="text-xs font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
-                                    {completedCount}/{stories.length} Completed
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-emerald-500 rounded-full transition-all duration-300"
-                                  style={{ width: `${overallPct}%` }}
-                                />
-                              </div>
-
-                              {/* Category / Mood Filter Chips */}
-                              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                                {STORY_CATEGORIES.map((cat) => (
-                                  <button
-                                    key={cat}
-                                    type="button"
-                                    onClick={() => setStoryCategoryFilter(cat)}
-                                    className={`px-3 py-1.5 rounded-full text-[11px] font-black shrink-0 transition-all ${
-                                      storyCategoryFilter === cat
-                                        ? 'bg-emerald-600 text-white shadow-xs'
-                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                    }`}
-                                  >
-                                    {cat}
-                                  </button>
-                                ))}
-                              </div>
-
-                              {/* Reading Status Filter */}
-                              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                                {[
-                                  { id: 'all', label: 'All' },
-                                  { id: 'in-progress', label: 'In Progress' },
-                                  { id: 'unread', label: 'Unread' },
-                                  { id: 'completed', label: 'Completed' },
-                                ].map((st) => (
-                                  <button
-                                    key={st.id}
-                                    type="button"
-                                    onClick={() => setStoryStatusFilter(st.id as any)}
-                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold shrink-0 border transition-all ${
-                                      storyStatusFilter === st.id
-                                        ? 'bg-slate-900 text-white border-slate-900'
-                                        : 'bg-white text-slate-500 border-slate-200 hover:border-slate-300'
-                                    }`}
-                                  >
-                                    {st.label}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          );
-                        })()}
-
-                        {(() => {
-                          const filteredStories = stories.filter((story) => {
-                            const cat = story.category || 'Motivation';
-                            if (storyCategoryFilter !== 'All' && cat !== storyCategoryFilter) return false;
-                            const key = getStoryKey(story);
-                            const pct = storyReadIds.includes(key) ? 100 : (storyProgress[key] || 0);
-                            if (storyStatusFilter === 'completed' && pct < 100) return false;
-                            if (storyStatusFilter === 'in-progress' && (pct <= 0 || pct >= 100)) return false;
-                            if (storyStatusFilter === 'unread' && pct > 0) return false;
-                            return true;
-                          });
-
-                          if (filteredStories.length === 0) {
-                            return (
-                              <div className="py-10 px-4 text-center rounded-2xl bg-slate-50 border border-dashed border-slate-200 flex flex-col items-center gap-2">
-                                <BookOpen className="w-7 h-7 text-slate-300" />
-                                <p className="text-xs font-bold text-slate-600">No stories match this filter</p>
-                                <button
-                                  type="button"
-                                  onClick={() => { setStoryCategoryFilter('All'); setStoryStatusFilter('all'); }}
-                                  className="px-3.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-[11px] font-black hover:bg-emerald-100 transition-colors"
-                                >
-                                  Show All Stories
-                                </button>
-                              </div>
-                            );
-                          }
-
-                          return filteredStories.map((story) => {
-                          const idx = stories.indexOf(story);
-                          const storyKey = getStoryKey(story);
-                          const pct = storyReadIds.includes(storyKey) ? 100 : (storyProgress[storyKey] || 0);
-                          const isRead = pct >= 100;
-                          const isInProgress = pct > 0 && pct < 100;
-                          const ytDuration = formatYoutubeDuration(story.content);
-                          const lengthLabel = getStoryLengthBadge(story.content);
-                          const catLabel = story.category || 'Motivation';
-                          return (
-                            <div
-                              key={storyKey}
-                              className="w-full flex items-start gap-2 p-2 rounded-2xl bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-emerald-300 transition-all group shadow-2xs"
-                            >
-                              <button
-                                onClick={() => {
-                                  stopStoryAudio(true);
-                                  setDailyStory(story);
-                                  setShowStoryHindi(false);
-                                }}
-                                className="flex-1 min-w-0 flex items-start gap-3 text-left active:scale-[0.99]"
-                              >
-                                {/* YouTube-style 16:9 Thumbnail with bottom progress bar */}
-                                <div className="relative w-36 sm:w-44 aspect-video rounded-xl overflow-hidden shrink-0 bg-gradient-to-br from-emerald-600 to-teal-700 flex items-center justify-center border border-slate-200/80">
-                                  {story.imageUrl ? (
-                                    <img
-                                      src={story.imageUrl}
-                                      alt={story.title}
-                                      width={176}
-                                      height={99}
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                                    />
-                                  ) : (
-                                    <BookOpen className="w-8 h-8 text-white/90" />
-                                  )}
-                                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black tracking-wider shadow-xs">
-                                    EP {idx + 1}
-                                  </span>
-                                  <span className="absolute bottom-2 right-1.5 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold tracking-wide">
-                                    {ytDuration}
-                                  </span>
-                                  {pct > 0 && (
-                                    <div className="absolute bottom-0 inset-x-0 h-1 bg-black/40">
-                                      <div
-                                        className={`h-full ${isRead ? 'bg-emerald-400' : 'bg-rose-500'}`}
-                                        style={{ width: `${pct}%` }}
-                                      />
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* YouTube-style Right Info */}
-                                <div className="min-w-0 flex-1 py-0.5">
-                                  <h3 className="text-sm sm:text-base font-bold text-slate-900 line-clamp-2 leading-snug group-hover:text-emerald-700 transition-colors">
-                                    {story.title}
-                                  </h3>
-                                  <p className="text-[11px] font-semibold text-slate-500 mt-1 truncate">
-                                    Episode {idx + 1} • {catLabel} • {lengthLabel}
-                                  </p>
-                                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px] font-bold text-slate-400">
-                                    <span>{formatStoryDuration(story.content)}</span>
-                                    {isRead ? (
-                                      <span className="inline-flex items-center gap-0.5 text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full">
-                                        <CheckCircle className="w-2.5 h-2.5" /> Completed
-                                      </span>
-                                    ) : isInProgress ? (
-                                      <span className="inline-flex items-center gap-0.5 text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full">
-                                        ▶ {pct}% · Resume
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded-full">
-                                        New
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </button>
-                              {isAdmin && story.id && story.id !== 'fallback_1' && (
-                                <button
-                                  type="button"
-                                  onClick={() => startAdminEditStory(story)}
-                                  className="shrink-0 p-2 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100 hover:bg-indigo-100 transition-colors"
-                                  title="Edit story"
-                                  aria-label={`Edit ${story.title}`}
-                                >
-                                  <Pencil className="w-4 h-4" />
-                                </button>
-                              )}
-                            </div>
-                          );
-                        });
-                        })()}
-                        {storyHasMore && storyNextCursor !== null && (
-                          <button
-                            type="button"
-                            disabled={storyLoadingMore}
-                            onClick={() => prefetchStories(storyNextCursor)}
-                            className="w-full py-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-black hover:bg-emerald-100 disabled:opacity-50 transition-colors"
-                          >
-                            {storyLoadingMore ? 'Loading...' : 'Load More Episodes'}
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <>
-                        <div className="mb-3">
-                          <div className="flex items-center gap-2 text-[10px] font-black text-slate-400 uppercase tracking-widest">
-                            <span>{dailyStory.date}</span>
-                            <span>•</span>
-                            <span className="inline-flex items-center gap-1 text-emerald-600">
-                              <Clock className="w-3 h-3" /> {formatStoryDuration(dailyStory.content)}
-                            </span>
-                          </div>
-                          <h2 className="text-xl font-black text-slate-900 mt-0.5">{dailyStory.title}</h2>
-                        </div>
-
-                        {dailyStory.imageUrl && (
-                          <div className="mb-4 rounded-2xl overflow-hidden border border-slate-100 shadow-sm bg-slate-100">
-                            <img
-                              src={dailyStory.imageUrl}
-                              alt={dailyStory.title}
-                              width={600}
-                              height={224}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full max-h-56 object-cover"
-                            />
-                          </div>
-                        )}
-
-                        {/* Story Player & Story-Only Font Zoom Toolbar */}
-                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mb-3 rounded-2xl bg-slate-100/90 border border-slate-200">
-                          <div className="flex items-center gap-2">
-                            <button
-                              onClick={() => toggleStoryPlayPause(dailyStory.content)}
-                              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black active:scale-95 transition-all shadow-sm ${
-                                storyAudioStatus === 'playing'
-                                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
-                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                              }`}
-                            >
-                              {storyAudioStatus === 'playing' ? (
-                                <><Pause className="w-4 h-4" /> Pause</>
-                              ) : storyAudioStatus === 'paused' ? (
-                                <><Play className="w-4 h-4" /> Resume</>
-                              ) : (
-                                <><Volume2 className="w-4 h-4" /> Listen</>
-                              )}
-                            </button>
-                            {storyAudioStatus !== 'idle' && (
-                              <button
-                                onClick={() => stopStoryAudio(true)}
-                                className="p-2 rounded-xl bg-white text-slate-600 hover:text-slate-900 border border-slate-200 active:scale-95 transition-all"
-                                title="Restart"
-                                aria-label="Restart audio"
-                              >
-                                <RotateCcw className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-
-                          {/* Story-Only Font Zoom Controls */}
-                          <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-xl border border-slate-200">
-                            <span className="text-[10px] font-bold text-slate-400 mr-1">Font</span>
-                            <button
-                              onClick={() => updateStoryFontSize(-2)}
-                              disabled={storyFontSize <= 13}
-                              className="px-2 py-1 rounded-lg text-xs font-black text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                              title="Zoom Out Story Font"
-                            >
-                              A-
-                            </button>
-                            <span className="text-[11px] font-black text-slate-600 min-w-[34px] text-center">
-                              {storyFontSize}px
-                            </span>
-                            <button
-                              onClick={() => updateStoryFontSize(2)}
-                              disabled={storyFontSize >= 28}
-                              className="px-2 py-1 rounded-lg text-xs font-black text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                              title="Zoom In Story Font"
-                            >
-                              A+
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Story Content with Word-by-Word Highlighter & Story-Only Font Size */}
-                        <div
-                          className="p-4 rounded-2xl bg-slate-50 border border-slate-100 text-slate-800 font-medium mb-4 select-text"
-                          style={{ fontSize: `${storyFontSize}px`, lineHeight: 2.0 }}
-                        >
-                          {dailyStory.content
-                            .trim()
-                            .split(/\s+/)
-                            .filter(Boolean)
-                            .map((word, wIdx) => {
-                              const isActive = wIdx === storyHighlightIdx;
-                              return (
-                                <React.Fragment key={wIdx}>
-                                  <span
-                                    onClick={() => playStoryFromIndex(dailyStory.content, wIdx)}
-                                    className={`inline cursor-pointer rounded px-0.5 transition-colors duration-75 ${
-                                      isActive
-                                        ? 'bg-amber-300 text-slate-950'
-                                        : 'hover:bg-emerald-100/70'
-                                    }`}
-                                  >
-                                    {word}
-                                  </span>{' '}
-                                </React.Fragment>
-                              );
-                            })}
-                        </div>
-
-                        {dailyStory.hindiSummary && (
-                          <div className="mb-4">
-                            <button
-                              onClick={() => setShowStoryHindi(v => !v)}
-                              className="text-xs font-black text-indigo-600 hover:text-indigo-700 mb-2"
-                            >
-                              {showStoryHindi ? 'Hide Hindi Summary ▲' : 'Show Hindi Summary ▼'}
-                            </button>
-                            {showStoryHindi && (
-                              <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-100 text-xs font-semibold text-indigo-900 leading-relaxed">
-                                {dailyStory.hindiSummary}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {dailyStory.words && dailyStory.words.length > 0 && (
-                          <div className="mb-5">
-                            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Key Words</p>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {dailyStory.words.map((w, idx) => (
-                                <button
-                                  key={idx}
-                                  onClick={() => playWord(w.word)}
-                                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-emerald-400 text-left transition-all"
-                                >
-                                  <div>
-                                    <p className="text-xs font-black text-slate-900">{w.word}</p>
-                                    <p className="text-[11px] font-medium text-slate-500">{w.meaning}</p>
-                                  </div>
-                                  <Volume2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {(() => {
-                          const storyKey = dailyStory.id || `${dailyStory.date}_${dailyStory.title}`;
-                          const isRead = storyReadIds.includes(storyKey);
-                          return (
-                            <button
-                              onClick={() => markStoryRead(dailyStory)}
-                              disabled={isRead}
-                              className={`w-full py-3.5 rounded-2xl font-black text-sm transition-all flex items-center justify-center gap-2 ${
-                                isRead
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-slate-900 text-white hover:bg-emerald-600 active:scale-95 shadow-lg'
-                              }`}
-                            >
-                              <CheckCircle className="w-4 h-4" />
-                              {isRead ? 'Completed (+25 XP)' : 'Mark as Read (+25 XP)'}
-                            </button>
-                          );
-                        })()}
-                      </>
-                    )}
-                  </div>
                 </div>
               )}
             </div>
@@ -8053,7 +7730,10 @@ function App() {
         <AdminStoryLibraryModal
           open={adminStoryCmsOpen}
           onClose={() => setAdminStoryCmsOpen(false)}
-          onSaved={() => setStoryLibraryRefreshKey((k) => k + 1)}
+          onSaved={() => {
+            invalidateStoryLibraryCache();
+            setStoryLibraryRefreshKey((k) => k + 1);
+          }}
         />
 
         <AnimatePresence>

@@ -17,6 +17,7 @@ import {
 import { Share } from '@capacitor/share';
 import { Capacitor } from '@capacitor/core';
 import { storyLibraryApi } from '../../lib/storyLibraryApi';
+import { getCachedDetail, setCachedDetail } from '../../lib/storyLibraryCache';
 import {
   deleteDownloadedBundle,
   formatBytes,
@@ -56,12 +57,21 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
   onDownloadChanged,
   onBack,
 }) => {
-  const [loading, setLoading] = useState(true);
+  const detailCacheKey = `${summary.contentType}:${summary.id}`;
+  const initialStory = summary.contentType === 'short_story' ? getCachedDetail<ShortStoryDetail>(detailCacheKey) : null;
+  const initialAudio = summary.contentType === 'audio_story' ? getCachedDetail<AudioStoryDetail>(detailCacheKey) : null;
+  const initialEpisodes = summary.contentType === 'series' ? getCachedDetail<SeriesEpisode[]>(detailCacheKey) || [] : [];
+  const initialChapters = summary.contentType === 'novel' ? getCachedDetail<NovelChapter[]>(detailCacheKey) || [] : [];
+  const hasInitialDetail = Boolean(
+    initialStory || initialAudio || initialEpisodes.length > 0 || initialChapters.length > 0
+  );
+
+  const [loading, setLoading] = useState(!hasInitialDetail);
   const [error, setError] = useState<string | null>(null);
-  const [storyDetail, setStoryDetail] = useState<ShortStoryDetail | null>(null);
-  const [audioDetail, setAudioDetail] = useState<AudioStoryDetail | null>(null);
-  const [episodes, setEpisodes] = useState<SeriesEpisode[]>([]);
-  const [chapters, setChapters] = useState<NovelChapter[]>([]);
+  const [storyDetail, setStoryDetail] = useState<ShortStoryDetail | null>(initialStory);
+  const [audioDetail, setAudioDetail] = useState<AudioStoryDetail | null>(initialAudio);
+  const [episodes, setEpisodes] = useState<SeriesEpisode[]>(initialEpisodes);
+  const [chapters, setChapters] = useState<NovelChapter[]>(initialChapters);
   const [progress, setProgress] = useState<UserProgressRecord | null>(initialProgress || null);
 
   const [downloadedBundle, setDownloadedBundle] = useState<DownloadedBundle | null>(null);
@@ -78,9 +88,21 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
   }, [initialProgress]);
 
   useEffect(() => {
+    const handleHardwareBack = (e: Event) => {
+      if (e.defaultPrevented || readerOpen || playerOpen) return;
+      e.preventDefault();
+      onBack();
+    };
+    window.addEventListener('lexi:hardware-back', handleHardwareBack);
+    return () => window.removeEventListener('lexi:hardware-back', handleHardwareBack);
+  }, [readerOpen, playerOpen, onBack]);
+
+  useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      setLoading(true);
+      const key = `${summary.contentType}:${summary.id}`;
+      const cached = getCachedDetail<unknown>(key);
+      if (!cached) setLoading(true);
       setError(null);
       try {
         const offline = await getDownloadedBundle(summary.contentType, summary.id);
@@ -89,50 +111,58 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
         if (summary.contentType === 'short_story') {
           try {
             const res = await storyLibraryApi.getStoryDetails(summary.id);
+            setCachedDetail(key, res.story);
             if (!cancelled) setStoryDetail(res.story);
           } catch (e) {
             if (offline?.item) {
               if (!cancelled) setStoryDetail(offline.item as ShortStoryDetail);
-            } else {
+            } else if (!cached) {
               throw e;
             }
           }
         } else if (summary.contentType === 'series') {
           try {
             const res = await storyLibraryApi.getSeriesEpisodes(summary.id);
-            if (!cancelled) setEpisodes(res.episodes || []);
+            const list = res.episodes || [];
+            setCachedDetail(key, list);
+            if (!cancelled) setEpisodes(list);
           } catch (e) {
             if (offline?.parts) {
               if (!cancelled) setEpisodes(offline.parts as SeriesEpisode[]);
-            } else {
+            } else if (!cached) {
               throw e;
             }
           }
         } else if (summary.contentType === 'novel') {
           try {
             const res = await storyLibraryApi.getNovelChapters(summary.id);
-            if (!cancelled) setChapters(res.chapters || []);
+            const list = res.chapters || [];
+            setCachedDetail(key, list);
+            if (!cancelled) setChapters(list);
           } catch (e) {
             if (offline?.parts) {
               if (!cancelled) setChapters(offline.parts as NovelChapter[]);
-            } else {
+            } else if (!cached) {
               throw e;
             }
           }
         } else if (summary.contentType === 'audio_story') {
           try {
             const res = await storyLibraryApi.getAudioStoryDetails(summary.id);
+            setCachedDetail(key, res.audioStory);
             if (!cancelled) setAudioDetail(res.audioStory);
           } catch (e) {
             if (offline?.item) {
               if (!cancelled) setAudioDetail(offline.item as AudioStoryDetail);
-            } else {
+            } else if (!cached) {
               throw e;
             }
           }
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load content details.');
+        if (!cancelled && !cached) {
+          setError(err instanceof Error ? err.message : 'Could not load content details.');
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -327,6 +357,7 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
         contentType="short_story"
         title={storyDetail.title}
         subtitle={`${storyDetail.categoryName} • ${storyDetail.readingDurationMin} min read`}
+        coverImage={storyDetail.coverImage || summary.coverImage}
         content={storyDetail.content}
         hindiSummary={storyDetail.hindiSummary}
         words={storyDetail.words}
@@ -353,6 +384,7 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
         partLabel={`Episode ${ep.episodeNumber} of ${episodes.length}`}
         title={ep.title}
         subtitle={summary.title}
+        coverImage={ep.thumbnail || summary.coverImage}
         content={ep.content}
         hindiSummary={ep.hindiSummary}
         words={ep.words}
@@ -389,6 +421,7 @@ export const ContentDetailView: React.FC<ContentDetailViewProps> = ({
         partLabel={`Chapter ${ch.chapterNumber} of ${chapters.length}`}
         title={ch.title}
         subtitle={summary.title}
+        coverImage={summary.coverImage}
         content={ch.content}
         hindiSummary={ch.hindiSummary}
         words={ch.words}

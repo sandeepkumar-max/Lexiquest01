@@ -9,9 +9,12 @@ admin.initializeApp();
 setGlobalOptions({ region: 'asia-south1', maxInstances: 20, timeoutSeconds: 20, memory: '256MiB' });
 
 const GEMINI_API_KEY = defineSecret('GEMINI_API_KEY');
+const REVENUECAT_WEBHOOK_SECRET = defineSecret('REVENUECAT_WEBHOOK_SECRET');
+const REVENUECAT_SECRET_API_KEY = defineSecret('REVENUECAT_SECRET_API_KEY');
 const GEMINI_MODEL = defineString('GEMINI_MODEL', { default: 'gemini-3.5-flash-lite' });
 const ADMIN_EMAIL = defineString('ADMIN_EMAIL', { default: '' });
 const ALLOWED_ORIGINS = defineString('ALLOWED_ORIGINS', { default: '' });
+const REVENUECAT_ENTITLEMENT_ID = 'LexiQuest Premium';
 const db = admin.firestore();
 const FREE_AI_LIMIT = 10;
 const FREE_DICTIONARY_LIMIT = 10;
@@ -131,6 +134,77 @@ function isUnlimitedUser(token) {
   return token.admin === true || token.premium === true || verifiedAdminEmail;
 }
 
+function safeBearerEquals(authHeader, expectedSecret) {
+  const expected = `Bearer ${String(expectedSecret || '')}`;
+  const actual = String(authHeader || '');
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || b.length <= 7) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isAnonymousOrInvalidRcId(id) {
+  const clean = String(id || '').trim();
+  return !clean || clean.startsWith('$RCAnonymousID:') || clean.length > 128;
+}
+
+async function syncUserPremiumFromRevenueCat(uid) {
+  if (isAnonymousOrInvalidRcId(uid)) {
+    return { skipped: true, premium: false };
+  }
+
+  let userRecord;
+  try {
+    userRecord = await admin.auth().getUser(uid);
+  } catch (err) {
+    if (err?.code === 'auth/user-not-found') {
+      return { skipped: true, premium: false };
+    }
+    throw httpError(502, 'AUTH_LOOKUP_FAILED', 'Could not look up user account.');
+  }
+
+  let rcResponse;
+  try {
+    rcResponse = await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(uid)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${REVENUECAT_SECRET_API_KEY.value()}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    throw httpError(
+      isTimeout ? 504 : 502,
+      isTimeout ? 'REVENUECAT_TIMEOUT' : 'REVENUECAT_UNAVAILABLE',
+      'Could not verify subscription with RevenueCat.'
+    );
+  }
+
+  if (!rcResponse.ok) {
+    throw httpError(502, 'REVENUECAT_ERROR', `RevenueCat verification failed (${rcResponse.status}).`);
+  }
+
+  const rcData = await rcResponse.json().catch(() => null);
+  const ent = rcData?.subscriber?.entitlements?.[REVENUECAT_ENTITLEMENT_ID];
+  const expiresAtMs = ent?.expires_date ? Date.parse(ent.expires_date) : null;
+  const isActive = Boolean(ent && (ent.expires_date === null || (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now())));
+
+  const existing = userRecord.customClaims || {};
+  if (isActive) {
+    if (existing.premium !== true) {
+      await admin.auth().setCustomUserClaims(uid, { ...existing, premium: true });
+    }
+  } else if (Object.prototype.hasOwnProperty.call(existing, 'premium')) {
+    const nextClaims = { ...existing };
+    delete nextClaims.premium;
+    await admin.auth().setCustomUserClaims(uid, nextClaims);
+  }
+
+  return { skipped: false, premium: isActive };
+}
+
 function usageFrom(data, unlimited) {
   const today = indiaDay();
   const aiUsed = data?.ai?.date === today ? Number(data.ai.used || 0) : 0;
@@ -209,6 +283,50 @@ function handler(fn, options = {}) {
   });
 }
 
+exports.syncPremium = handler(async (req, res) => {
+  const token = await requireUser(req);
+  enforceRateLimit(`uid:syncPremium:${token.uid}`, 10, 60_000);
+  const result = await syncUserPremiumFromRevenueCat(token.uid);
+  res.json({ premium: result.premium });
+}, { secrets: [REVENUECAT_SECRET_API_KEY], rateLimit: { max: 20, windowMs: 60_000 } });
+
+exports.revenuecatWebhook = onRequest(
+  { secrets: [REVENUECAT_WEBHOOK_SECRET, REVENUECAT_SECRET_API_KEY] },
+  async (req, res) => {
+    if (req.method !== 'POST') return res.status(405).send('Method not allowed');
+    if (!safeBearerEquals(req.get('authorization'), REVENUECAT_WEBHOOK_SECRET.value())) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    try {
+      const event = req.body?.event || req.body || {};
+      const candidateIds = new Set();
+
+      if (event.type === 'TRANSFER') {
+        if (Array.isArray(event.transferred_from)) {
+          for (const id of event.transferred_from) candidateIds.add(String(id || '').trim());
+        }
+        if (Array.isArray(event.transferred_to)) {
+          for (const id of event.transferred_to) candidateIds.add(String(id || '').trim());
+        }
+      } else {
+        if (event.app_user_id) candidateIds.add(String(event.app_user_id).trim());
+        if (event.original_app_user_id) candidateIds.add(String(event.original_app_user_id).trim());
+      }
+
+      for (const uid of candidateIds) {
+        await syncUserPremiumFromRevenueCat(uid);
+      }
+
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      logger.error('RevenueCat webhook sync failed', error);
+      const status = error?.status && error.status >= 500 ? error.status : 502;
+      return res.status(status).json({ error: error?.message || 'Webhook processing failed' });
+    }
+  }
+);
+
 exports.usage = handler(async (req, res) => {
   const token = await requireUser(req);
   enforceRateLimit(`uid:usage:${token.uid}`, 30, 60_000);
@@ -239,6 +357,7 @@ exports.ai = handler(async (req, res) => {
           ...safeHistory, { role: 'user', content: text },
         ],
       }),
+      signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw httpError(502, 'AI_UNAVAILABLE', 'Lexi is temporarily unavailable. Please try again.');
     const body = await response.json(); const content = body?.choices?.[0]?.message?.content?.trim();
@@ -246,9 +365,12 @@ exports.ai = handler(async (req, res) => {
     res.json({ content, usage });
   } catch (error) {
     await refund(token.uid, 'ai', unlimited);
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw httpError(504, 'AI_TIMEOUT', 'Lexi took too long to respond. Please try again.');
+    }
     throw error;
   }
-}, { secrets: [GEMINI_API_KEY], rateLimit: { max: 30, windowMs: 60_000 } });
+}, { secrets: [GEMINI_API_KEY], timeoutSeconds: 30, rateLimit: { max: 30, windowMs: 60_000 } });
 
 exports.dictionary = handler(async (req, res) => {
   const token = await requireUser(req);
@@ -265,7 +387,9 @@ exports.dictionary = handler(async (req, res) => {
       const cached = await cacheRef.get();
       entry = cached.exists ? cached.data()?.entry : null;
       if (!entry) {
-        const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
+        const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, {
+          signal: AbortSignal.timeout(8_000),
+        });
         if (!response.ok) throw httpError(response.status === 404 ? 404 : 502, response.status === 404 ? 'WORD_NOT_FOUND' : 'DICTIONARY_UNAVAILABLE', response.status === 404 ? `\"${word}\" was not found.` : 'Dictionary is temporarily unavailable.');
         const data = await response.json(); entry = data?.[0];
         if (!entry) throw httpError(404, 'WORD_NOT_FOUND', `\"${word}\" was not found.`);
@@ -276,6 +400,9 @@ exports.dictionary = handler(async (req, res) => {
     res.json({ entry, usage });
   } catch (error) {
     await refund(token.uid, 'dictionary', unlimited);
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw httpError(504, 'DICTIONARY_TIMEOUT', 'Dictionary took too long to respond. Please try again.');
+    }
     throw error;
   }
 });
@@ -293,7 +420,9 @@ exports.createRewardSession = handler(async (req, res) => {
 
 async function getVerifierKey(keyId) {
   if (Date.now() >= verifierKeys.expiresAt) {
-    const response = await fetch('https://www.gstatic.com/admob/reward/verifier-keys.json');
+    const response = await fetch('https://www.gstatic.com/admob/reward/verifier-keys.json', {
+      signal: AbortSignal.timeout(8_000),
+    });
     if (!response.ok) throw new Error('Could not load AdMob verifier keys');
     const payload = await response.json();
     verifierKeys = {
@@ -527,6 +656,7 @@ exports.dailyStory = handler(async (req, res) => {
         { role: 'user', content: prompt },
       ],
     }),
+    signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) throw httpError(502, 'STORY_UNAVAILABLE', 'Could not generate today\'s story.');
   const body = await response.json();

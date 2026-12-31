@@ -4,6 +4,7 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Compass,
@@ -29,6 +30,15 @@ import {
   X,
 } from 'lucide-react';
 import { storyLibraryApi } from '../../lib/storyLibraryApi';
+import { useDebouncedValue } from '../../lib/useDebouncedValue';
+import {
+  getCachedBrowse,
+  getCachedHomepage,
+  getCachedUserLibrary,
+  setCachedBrowse,
+  setCachedHomepage,
+  setCachedUserLibrary,
+} from '../../lib/storyLibraryCache';
 import {
   deleteDownloadedBundle,
   flushPendingOfflineProgress,
@@ -50,6 +60,7 @@ import { StoryCoverArt } from './StoryCoverArt';
 
 interface StoryLibraryViewProps {
   isAdmin?: boolean;
+  userId?: string;
   onBackToArena?: () => void;
 }
 
@@ -110,19 +121,22 @@ const TYPE_LABEL: Record<StoryContentType, string> = {
 
 export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
   isAdmin = false,
+  userId = 'default',
   onBackToArena,
 }) => {
   const [activeTab, setActiveTab] = useState<LibraryTab>('explore');
   const [subView, setSubView] = useState<SubView>({ kind: 'home' });
   const [selectedItem, setSelectedItem] = useState<StoryContentSummary | null>(null);
 
-  const [homepage, setHomepage] = useState<HomepageData | null>(null);
-  const [userLib, setUserLib] = useState<UserLibraryData | null>(null);
+  const [homepage, setHomepage] = useState<HomepageData | null>(() => getCachedHomepage());
+  const [userLib, setUserLib] = useState<UserLibraryData | null>(() => getCachedUserLibrary(userId));
   const [downloads, setDownloads] = useState<DownloadedBundle[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !getCachedHomepage());
   const [error, setError] = useState<string | null>(null);
   const [featuredIdx, setFeaturedIdx] = useState(0);
   const featuredCarouselRef = useRef<HTMLDivElement | null>(null);
+  const hasHomepageRef = useRef(Boolean(homepage));
+  hasHomepageRef.current = Boolean(homepage);
 
   // Browse / Search state
   const [browseItems, setBrowseItems] = useState<StoryContentSummary[]>([]);
@@ -133,6 +147,7 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
   // Global Search & Filter state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 350);
   const [filterType, setFilterType] = useState<StoryContentType | ''>('');
   const [filterDifficulty, setFilterDifficulty] = useState<DifficultyLevel | ''>('');
   const [filterCategoryId, setFilterCategoryId] = useState('');
@@ -145,7 +160,8 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
   }, []);
 
   const loadAll = useCallback(async () => {
-    setLoading(true);
+    const hasCached = hasHomepageRef.current;
+    if (!hasCached) setLoading(true);
     setError(null);
     try {
       await flushPendingOfflineProgress().catch(() => 0);
@@ -154,14 +170,20 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
         storyLibraryApi.getUserLibrary().catch(() => null),
       ]);
       setHomepage(hp);
-      if (lib) setUserLib(lib);
+      setCachedHomepage(hp);
+      if (lib) {
+        setUserLib(lib);
+        setCachedUserLibrary(lib, userId);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load Story Library.');
+      if (!hasHomepageRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not load Story Library.');
+      }
     } finally {
       setLoading(false);
     }
     loadDownloads();
-  }, [loadDownloads]);
+  }, [loadDownloads, userId]);
 
   useEffect(() => {
     loadAll();
@@ -199,7 +221,9 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
       const nextBookmarks = wasBookmarked
         ? prev.bookmarks.filter((b) => `${b.contentType}:${b.id}` !== key)
         : [item, ...prev.bookmarks];
-      return { ...prev, bookmarkKeys: nextKeys, bookmarks: nextBookmarks };
+      const next = { ...prev, bookmarkKeys: nextKeys, bookmarks: nextBookmarks };
+      setCachedUserLibrary(next, userId);
+      return next;
     });
     try {
       await storyLibraryApi.toggleBookmark(item.id, item.contentType);
@@ -221,12 +245,14 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
       const nextCompleted = record.completed
         ? [record, ...filterOut(prev.completed)]
         : prev.completed;
-      return {
+      const next = {
         ...prev,
         history: nextHistory,
         continueReading: nextContinue,
         completed: nextCompleted,
       };
+      setCachedUserLibrary(next, userId);
+      return next;
     });
   };
 
@@ -234,7 +260,25 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
   const fetchSubViewItems = useCallback(
     async (view: SubView, page = 1, append = false) => {
       if (view.kind !== 'type' && view.kind !== 'category' && view.kind !== 'search') return;
-      setBrowseLoading(true);
+      const cacheKey =
+        page === 1 && !append
+          ? view.kind === 'type'
+            ? `type:${view.contentType}`
+            : view.kind === 'category'
+              ? `category:${view.category.id}`
+              : null
+          : null;
+
+      const cached = cacheKey ? getCachedBrowse(cacheKey) : null;
+      if (cached) {
+        setBrowseItems(cached.items);
+        setBrowsePage(1);
+        setBrowseHasMore(cached.hasMore);
+        setBrowseLoading(false);
+      } else {
+        setBrowseLoading(true);
+      }
+
       try {
         let items: StoryContentSummary[] = [];
         let hasMore = false;
@@ -256,7 +300,7 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
           hasMore = res.hasMore;
         } else if (view.kind === 'search') {
           const res = await storyLibraryApi.searchStories({
-            query: searchQuery,
+            query: debouncedSearchQuery,
             contentType: filterType,
             difficulty: filterDifficulty,
             categoryId: filterCategoryId,
@@ -271,16 +315,19 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
           }
           hasMore = res.hasMore;
         }
+        if (cacheKey) {
+          setCachedBrowse(cacheKey, items, hasMore);
+        }
         setBrowseItems((prev) => (append ? [...prev, ...items] : items));
         setBrowsePage(page);
         setBrowseHasMore(hasMore);
       } catch {
-        if (!append) setBrowseItems([]);
+        if (!append && !cached) setBrowseItems([]);
       } finally {
         setBrowseLoading(false);
       }
     },
-    [searchQuery, filterType, filterDifficulty, filterCategoryId, filterMaxDuration, filterSort, progressMap]
+    [debouncedSearchQuery, filterType, filterDifficulty, filterCategoryId, filterMaxDuration, filterSort, progressMap]
   );
 
   useEffect(() => {
@@ -288,6 +335,24 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
       fetchSubViewItems(subView, 1, false);
     }
   }, [subView, fetchSubViewItems]);
+
+  useEffect(() => {
+    const handleHardwareBack = (e: Event) => {
+      if (e.defaultPrevented || selectedItem) return;
+      if (subView.kind !== 'home') {
+        e.preventDefault();
+        setSubView({ kind: 'home' });
+      } else if (searchOpen) {
+        e.preventDefault();
+        setSearchOpen(false);
+      } else if (onBackToArena) {
+        e.preventDefault();
+        onBackToArena();
+      }
+    };
+    window.addEventListener('lexi:hardware-back', handleHardwareBack);
+    return () => window.removeEventListener('lexi:hardware-back', handleHardwareBack);
+  }, [selectedItem, subView.kind, searchOpen, onBackToArena]);
 
   // If a content item is open, render ContentDetailView
   if (selectedItem) {
@@ -320,46 +385,24 @@ export const StoryLibraryView: React.FC<StoryLibraryViewProps> = ({
 
   return (
     <div className="space-y-4 pb-6 text-left animate-in fade-in duration-300">
-      {/* 1. Story Library Hero Banner (Clean, matching reference UI) */}
+      {/* 1. Story Library Header */}
       {visibility.hero && (
-        <div className="relative overflow-hidden rounded-2xl sm:rounded-3xl bg-gradient-to-r from-[#5B21B6] via-[#6D28D9] to-[#4338CA] px-4 py-3.5 sm:p-5 text-white shadow-md shadow-purple-200/60">
-          <div className="flex items-center justify-between gap-3 relative z-10">
-            <div className="flex items-center gap-3 min-w-0">
-              {onBackToArena && (
-                <button
-                  type="button"
-                  onClick={onBackToArena}
-                  className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 flex items-center justify-center shrink-0 text-white text-xs font-black"
-                  title="Back to Arena"
-                  aria-label="Back to Arena"
-                >
-                  ←
-                </button>
-              )}
-              <div className="w-11 h-11 rounded-2xl bg-white/15 backdrop-blur-sm border border-white/20 flex items-center justify-center shrink-0">
-                <BookOpen className="w-6 h-6 text-white" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-lg sm:text-2xl font-black tracking-tight leading-tight">Story Library</h2>
-                <p className="text-[11px] sm:text-xs font-semibold text-purple-100 mt-0.5">
-                  Read • Listen • Learn • Enjoy
-                </p>
-              </div>
-            </div>
-
-            {/* Decorative Books & Lantern Graphic */}
-            <div className="flex items-center gap-2 shrink-0">
-              <svg viewBox="0 0 88 56" className="w-20 h-12 sm:w-24 sm:h-14 drop-shadow-md" aria-hidden="true">
-                <rect x="4" y="34" width="44" height="8" rx="3" fill="#FDE68A" opacity="0.9" />
-                <rect x="8" y="25" width="40" height="8" rx="3" fill="#C4B5FD" opacity="0.95" />
-                <rect x="6" y="16" width="42" height="8" rx="3" fill="#FCA5A5" opacity="0.9" />
-                <circle cx="68" cy="30" r="14" fill="#FBBF24" opacity="0.28" />
-                <rect x="60" y="16" width="16" height="24" rx="4" fill="#FEF3C7" stroke="#F59E0B" strokeWidth="2" />
-                <circle cx="68" cy="28" r="4.5" fill="#F59E0B" />
-                <path d="M62 16 Q68 8 74 16" fill="none" stroke="#FDE68A" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-            </div>
-          </div>
+        <div className="rounded-2xl sm:rounded-3xl bg-gradient-to-r from-[#5B21B6] via-[#6D28D9] to-[#4338CA] px-4 py-3.5 sm:px-5 sm:py-4 text-white shadow-md shadow-purple-200/60 flex items-center gap-3">
+          {(onBackToArena || subView.kind !== 'home') && (
+            <button
+              type="button"
+              onClick={() => {
+                if (subView.kind !== 'home') setSubView({ kind: 'home' });
+                else if (onBackToArena) onBackToArena();
+              }}
+              className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 flex items-center justify-center shrink-0 text-white transition-colors"
+              aria-label="Back"
+              title="Back"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+          )}
+          <h2 className="text-lg sm:text-2xl font-black tracking-tight leading-tight">Story Library</h2>
         </div>
       )}
 
